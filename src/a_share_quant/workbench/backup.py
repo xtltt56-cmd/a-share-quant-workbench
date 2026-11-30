@@ -1402,7 +1402,7 @@ def _utc_now(clock: Callable[[], datetime]) -> datetime:
 
 
 def _temporary_path(destination: Path) -> Path:
-    return destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
+    return destination.with_name(f".quant-{uuid4().hex}.tmp")
 
 
 def _same_path(left: Path, right: Path) -> bool:

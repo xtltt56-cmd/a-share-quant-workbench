@@ -6,7 +6,8 @@ import argparse
 import hashlib
 import json
 import os
-from datetime import datetime, time, timedelta, timezone
+import socket
+from datetime import datetime, time, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -45,6 +46,7 @@ from a_share_quant.workbench.advisory_context import load_advisory_context, load
 from a_share_quant.workbench.advisory_service import AdvisoryWorkbenchService
 from a_share_quant.workbench.app import run_server
 from a_share_quant.workbench.service import WorkbenchService
+from a_share_quant.workbench.workspace_backup import WorkspaceBackup
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -264,6 +266,23 @@ def main(argv: list[str] | None = None) -> int:
         research_checkpoint_path = _inside(repo_root, args.research_checkpoint)
         storage_policy = ProjectStoragePolicy(repo_root)
         network_enabled = bool(args.network and not args.offline)
+        ledger_path = _operator_path(repo_root, args.advisory_ledger)
+        DailyBundleTransaction(repo_root, official_signal_path, price_guidance_path).recover()
+        backup = WorkspaceBackup(repo_root, {
+            "account-ledger.jsonl": ledger_path,
+            "account-ledger.jsonl.initialization.json":
+                ledger_path.with_name(ledger_path.name + ".initialization.json"),
+            "imported-account-snapshot.json": account_snapshot_path,
+            "official-daily.json": official_signal_path,
+            "price-guidance.json": price_guidance_path,
+            "research-checkpoint.json": research_checkpoint_path,
+        })
+        if backup.status()["restore"].get("status") == "QUEUED":
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener_probe:
+                listener_probe.settimeout(0.5)
+                if listener_probe.connect_ex(("127.0.0.1", args.port)) == 0:
+                    raise SystemExit("恢复前请先安全退出已有工作台。")
+            backup.apply_queued()
         research_supervisor = ResearchJobSupervisor(
             research_checkpoint_path.parent,
             storage_policy=storage_policy,
@@ -272,7 +291,6 @@ def main(argv: list[str] | None = None) -> int:
         governance = EvolutionRegistry(
             state_path=repo_root / ".runtime" / "research" / "evolution-registry.json"
         )
-        DailyBundleTransaction(repo_root, official_signal_path, price_guidance_path).recover()
         official_signal_store = OfficialSignalStore(official_signal_path)
         price_guidance_store = PriceGuidanceStore(price_guidance_path)
         known_instruments = _load_default_instrument_map()
@@ -285,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         advisory_service = AdvisoryWorkbenchService(
             initial_cash=args.advisory_initial_cash,
-            ledger_path=args.advisory_ledger,
+            ledger_path=ledger_path,
             known_instruments=known_instruments,
             official_signal_store=official_signal_store,
             context_provider=context_provider,
@@ -302,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
             price_guidance_store=price_guidance_store,
             supervisor=research_supervisor,
             governance=governance,
+            workspace_backup=backup,
             research_context_supplier=lambda tick_now, _service: _workbench_research_context(
                 repo_root, tick_now
             ),
@@ -731,6 +750,7 @@ def _workbench_research_context(repo_root: Path, now: datetime) -> dict[str, obj
     fingerprint = _verified_research_manifest_digest(policy)
     session_completed = _completed_trading_session(now)
     data_refreshed = _fresh_daily_signal_available(policy, now)
+    settlement_fingerprint = _settlement_fingerprint(policy, now, fingerprint)
     outcome_cutoff = None
     contest_path = policy.authorize(".runtime/research/prospective-contest.json")
     if data_refreshed:
@@ -751,12 +771,11 @@ def _workbench_research_context(repo_root: Path, now: datetime) -> dict[str, obj
         try:
             policy.revalidate(contest_path)
             _verify_frozen_contest(_read_local_json(contest_path))
-            shanghai = now.astimezone(ZoneInfo("Asia/Shanghai"))
-            outcome_cutoff = (
-                datetime.combine(
-                    shanghai.date() + timedelta(days=1), time.min, tzinfo=shanghai.tzinfo
-                ).astimezone(timezone.utc)
-            )
+            calendar = AShareTradingCalendar()
+            signal_date = calendar.latest_completed_session(now)
+            outcome_cutoff = calendar.prediction_deadline(signal_date)
+            if now >= outcome_cutoff:
+                outcome_cutoff = None
         except (OSError, SystemExit, ValueError):
             outcome_cutoff = None
     return {
@@ -764,7 +783,35 @@ def _workbench_research_context(repo_root: Path, now: datetime) -> dict[str, obj
         "data_fingerprint": fingerprint,
         "data_refreshed": data_refreshed,
         "outcome_cutoff": outcome_cutoff,
+        "settlement_fingerprint": settlement_fingerprint,
     }
+
+
+def _settlement_fingerprint(
+    policy: ProjectStoragePolicy, now: datetime, manifest_digest: str | None
+) -> str | None:
+    """Queue due local evidence independently of the current prediction window."""
+    from a_share_quant.runtime.research_worker import due_predictions
+    from a_share_quant.storage.prospective_ledger_store import ProspectiveLedgerStore
+
+    try:
+        ledger = ProspectiveLedgerStore(policy=policy, recover_incomplete_tail=False)
+        due = due_predictions(ledger, now)
+        if not due:
+            return None
+        files = []
+        for symbol in sorted({item.symbol for item in due}):
+            path = policy.authorize(f"data/lake/daily_bars/{symbol}.parquet")
+            policy.revalidate(path)
+            try:
+                info = path.stat()
+                files.append((symbol, info.st_size, info.st_mtime_ns))
+            except FileNotFoundError:
+                files.append((symbol, None, None))
+        encoded = json.dumps([manifest_digest, [item.id for item in due], files]).encode()
+        return hashlib.sha256(encoded).hexdigest()
+    except (OSError, ValueError):
+        return None
 
 
 def _derived_model_registration(

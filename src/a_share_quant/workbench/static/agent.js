@@ -1,5 +1,14 @@
 "use strict";
 (() => {
+  const overseas = selectedMarket !== "CN";
+  const foreignExtras = new Map();
+  if (overseas) {
+    const input = $("agent-add-code");
+    input.removeAttribute("pattern");
+    input.inputMode = "text";
+    input.maxLength = 20;
+    input.placeholder = selectedMarket === "HK" ? "股票代码，例如 00700" : "股票代码，例如 PLTR";
+  }
   let status = null, dirty = false, running = false, stopping = false, job = null;
   let results = [], total = 0, finished = 0;
   const selected = new Set(), extras = new Set(), limit = 10;
@@ -9,6 +18,11 @@
   const label = value => names[value] || zh(value) || "暂无";
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   function universe() {
+    if (overseas) {
+      const rows = new Map((window.foreignAgentStocks?.() || []).map(row => [row.symbol, row]));
+      for (const [symbol, row] of foreignExtras) rows.set(symbol, row);
+      return [...rows.values()];
+    }
     const rows = new Map();
     for (const row of [...(state.official_daily_candidates || []), ...(state.intraday_monitor || [])]) {
       if (/^\d{6}$/.test(row.symbol)) rows.set(row.symbol, {symbol:row.symbol, name:row.name || rows.get(row.symbol)?.name || row.symbol});
@@ -39,7 +53,7 @@
     $("agent-cancel").disabled = stopping;
     $("agent-question").disabled = running;
     $("agent-web-research").disabled = running || $("agent-question").value !== "research";
-    $("agent-start-notice").textContent = running ? (stopping ? "正在停止；不会继续队列中的股票。" : "切换页面不会中断任务；可随时停止本批。") : status?.status !== "READY" ? ((status?.notice_zh || "正在读取助手配置…") + " 请在“API 与模式设置”中处理。") : !selected.size ? "先勾选股票，再开始分析；本页不会自动产生 API 费用。" : "已准备好，点击按钮才开始联网检索与模型分析。";
+    $("agent-start-notice").textContent = running ? (stopping ? "正在停止；不会继续队列中的股票。" : "切换页面不会中断任务；可随时停止本批。") : status?.status !== "READY" ? ((status?.notice_zh || "正在读取助手配置…") + (status?.status === "PRICE_REVIEW_REQUIRED" ? "" : " 请在“API 与模式设置”中处理。")) : !selected.size ? "先勾选股票，再开始分析；本页不会自动产生 API 费用。" : "已准备好，点击按钮才开始联网检索与模型分析。";
     $("agent-step-run").textContent = running ? (stopping ? "正在停止" : "执行中") : results.length ? "已结束" : "未启动";
   }
   function renderStatus() {
@@ -53,6 +67,10 @@
     $("agent-key-status").textContent = credential.error ? "本机密钥文件无法解密或核验，请重新保存。" : credential.configured ? "已配置密钥 · " + ({SAVED:"网页保存（Windows 加密）",ENVIRONMENT:"已有环境变量",LEGACY_FILE:"已有本机配置"}[credential.source] || "本机配置") + " · 不显示密钥内容" : "尚未配置，请在下方粘贴 API 密钥。";
     $("agent-key-save").disabled = !credential.can_save || running || status.status === "RUNNING";
     $("agent-key-remove").disabled = !(credential.saved || credential.error) || running || status.status === "RUNNING";
+    const pricing = status.pricing;
+    $("agent-pricing").textContent = pricing
+      ? "云端计价 " + pricing.version + " · 复核 " + pricing.reviewed_on + " · 有效至 " + pricing.valid_through
+      : "暂无可核验的云端计价，请检查工作台版本。";
     $("agent-budget-usage").textContent = status.budget_notice_zh || "今日已结算及保守预留（美元）：" + (status.today_reserved_and_spent_usd ?? "暂不可核验");
     $("agent-experiment-usage").textContent = "实验累计（人民币）：" + (status.experiment?.reserved_and_spent ?? "0") + " / " + (status.experiment?.limit ?? cfg.experiment_budget_cny) + " 元 · 不跨日重置";
     $("agent-connection-status").textContent = "连接核验：" + label(status.probe.status) + (status.probe.checked_at ? " · " + time(status.probe.checked_at) : "");
@@ -80,8 +98,18 @@
   }
   function resultCard(value) {
     const answer = value.result, workflow = value.workflow_evidence;
-    let html = '<article class="panel agent-result-card"><div class="panel-heading"><div><h2>'+esc(value.name || stockName(value.symbol))+' <small class="muted">'+esc(value.symbol)+'</small></h2><p>'+esc(label(value.status))+'</p></div><button data-stock="'+esc(value.symbol)+'">股票详情</button></div>';
-    if (workflow) html += '<div class="agent-rule-summary"><h3>工作流 · 原始规则结论</h3>'+def("候选分数",number(workflow.candidate?.normalized_score))+def("参考价格区间",range(workflow.price_guidance))+def("公告检查",riskZh(workflow.event_risk?.level || "UNKNOWN"))+def("阻塞条件",workflow.blocking_reasons.length ? workflow.blocking_reasons.map(zh).join("；") : "无已报告阻塞项")+'</div>';
+    const details = overseas
+      ? '<button data-foreign-symbol="'+esc(value.symbol)+'" data-listing-id="'+esc(value.listing_id || "")+'">股票详情</button>'
+      : '<button data-stock="'+esc(value.symbol)+'">股票详情</button>';
+    let html = '<article class="panel agent-result-card"><div class="panel-heading"><div><h2>'+esc(value.name || stockName(value.symbol))+' <small class="muted">'+esc(value.symbol)+'</small></h2><p>'+esc(label(value.status))+'</p></div>'+details+'</div>';
+    if (workflow) {
+      const plan = workflow.price_guidance;
+      const prices = overseas && present(plan?.entry_lower)
+        ? number(plan.entry_lower, selectedMarket === "HK" ? 3 : 2) + " – "
+          + number(plan.entry_upper, selectedMarket === "HK" ? 3 : 2) + " " + plan.currency
+        : range(plan);
+      html += '<div class="agent-rule-summary"><h3>工作流 · 原始规则结论</h3>'+def("候选分数",number(workflow.candidate?.normalized_score))+def("参考价格区间",prices)+def("公告检查",riskZh(workflow.event_risk?.level || "UNKNOWN"))+def("阻塞条件",workflow.blocking_reasons.length ? workflow.blocking_reasons.map(zh).join("；") : "无已报告阻塞项")+'</div>';
+    }
     if (answer) {
       html += '<div class="agent-verdict"><span class="muted">Agent · 补充判断</span><h3>'+esc(label(answer.research?.conclusion || answer.status))+'</h3><p>'+esc(answer.summary_zh)+'</p></div>';
       if (answer.research) {
@@ -93,6 +121,11 @@
     } else html += '<p>'+esc(value.notice_zh || label(value.status))+'</p>';
     const metrics = value.research_evidence?.metrics || {};
     if (Object.keys(metrics).length) html += '<details><summary>可核验的历史指标</summary>'+Object.values(metrics).map(metric => def(metric.label,number(metric.value) + " " + metric.unit)).join("")+ '<p class="muted">'+esc(value.research_evidence.method_notice_zh)+'</p></details>';
+    const filings = value.research_evidence?.announcements || [];
+    if (overseas && filings.length) html += '<details><summary>本次引用的公告线索 · '+filings.length
+      + '</summary><ul>'+filings.map(row => '<li>'+sourceLink({url:row.source_url, title:row.title})
+        + ' <small class="muted">'+esc(row.source)+' · '+esc(row.announced_at?.slice(0, 10))+'</small></li>').join("")
+      + '</ul></details>';
     if (value.web_research) {
       const sources = new Map(), limitations = new Set();
       for (const evidence of value.web_evidence || []) {
@@ -129,7 +162,10 @@
         const latest = await refreshStatus();
         if (!latest || latest.status !== "READY") break;
         try {
-          job = await api("/api/agent/start", {symbol,question,web_research:web}, "agent");
+          const stock = universe().find(row => row.symbol === symbol);
+          const payload = {symbol,question,web_research:web};
+          if (overseas) Object.assign(payload, {market:selectedMarket, listing_id:stock?.listing_id || ""});
+          job = await api("/api/agent/start", payload, "agent");
           renderResults();
           if (stopping && active(job.status)) await api("/api/agent/cancel", {task_id:job.task_id}, "agent");
           while (active(job.status)) {
@@ -162,15 +198,38 @@
   $("agent-stock-search").oninput = renderSelection;
   $("agent-select-all").onclick = () => { if (running) return; const rows = visibleStocks(); for (const row of rows) if (selected.size < limit) selected.add(row.symbol); $("agent-selection-message").textContent = rows.some(row => !selected.has(row.symbol)) ? "已达到每批上限，剩余股票请分批处理。" : "已选择当前筛选列表。"; renderSelection(); };
   $("agent-clear").onclick = () => { if (!running) { selected.clear(); $("agent-selection-message").textContent = ""; renderSelection(); } };
-  function addStock(symbol) {
+  function addStock(symbol, listingId, name) {
     if (running) { $("agent-selection-message").textContent = "本批正在运行，结束后可修改选择。"; return; }
-    if (!/^\d{6}$/.test(symbol)) return;
+    if (overseas ? !listingId : !/^\d{6}$/.test(symbol)) return;
     if (selected.size >= limit && !selected.has(symbol)) { $("agent-selection-message").textContent = "已达到每批上限，请先取消部分股票。"; return; }
-    extras.add(symbol); selected.add(symbol); renderSelection();
+    if (overseas) foreignExtras.set(symbol, {symbol, name:name || symbol, listing_id:listingId});
+    else extras.add(symbol);
+    selected.add(symbol);
+    renderSelection();
   }
-  $("agent-add-form").onsubmit = event => { event.preventDefault(); addStock($("agent-add-code").value.trim()); $("agent-add-code").value = ""; };
+  $("agent-add-form").onsubmit = async event => {
+    event.preventDefault();
+    const input = $("agent-add-code");
+    const code = input.value.trim().toUpperCase().replace("-", ".");
+    if (!overseas) { addStock(code); input.value = ""; return; }
+    const symbol = selectedMarket === "HK" && /^\d{1,5}$/.test(code) ? code.padStart(5, "0") : code;
+    try {
+      const result = await api("/api/foreign/search?" + new URLSearchParams({market:selectedMarket, q:symbol}));
+      if (input.value.trim().toUpperCase().replace("-", ".") !== code) return;
+      const row = result.rows.find(item => item.symbol === symbol);
+      if (!row) { $("agent-selection-message").textContent = "请核对本市场股票代码或等待名录更新"; return; }
+      addStock(row.symbol, row.listing_id, row.name);
+      input.value = "";
+    } catch (error) { $("agent-selection-message").textContent = error.message; }
+  };
   document.addEventListener("quant:state-updated", renderSelection);
-  document.addEventListener("click", event => { const button = event.target.closest("[data-agent-stock]"); if (button) { addStock(button.dataset.agentStock); location.hash = "agent"; } });
+  document.addEventListener("click", event => {
+    const button = event.target.closest("[data-agent-stock]");
+    if (!button) return;
+    addStock(button.dataset.agentStock, button.dataset.listingId, button.dataset.stockName);
+    if (overseas && $("foreign-stock-dialog").open) $("foreign-stock-dialog").close();
+    location.hash = "agent";
+  });
   $("stock-agent-entry").onclick = () => { addStock(activeStock); $("stock-dialog").close(); location.hash = "agent"; };
   $("agent-question").onchange = renderControls;
   $("agent-start").onclick = runBatch;

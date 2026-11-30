@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from a_share_quant.data.normalization import normalize_symbol
 from a_share_quant.market.trading_calendar import AShareTradingCalendar, CalendarUnavailableError
 from a_share_quant.workbench.advisory_service import AdvisoryWorkbenchService
 from a_share_quant.workbench.service import WorkbenchService
+
+if TYPE_CHECKING:
+    from a_share_quant.workbench.foreign_markets import ForeignMarkets
+from a_share_quant.workbench.foreign_validation import MODEL_VERSION
 
 
 class WorkbenchContextTools:
@@ -121,6 +126,87 @@ class WorkbenchContextTools:
             "cloud_transfer_authorized": False,
         })
         return _with_evidence(result, observed_at=self.service.clock().isoformat())
+
+
+class ForeignContextTools:
+    """Read-only public evidence for one listing selected by the user."""
+
+    def __init__(self, markets: ForeignMarkets, market: str, symbol: str, listing_id: str):
+        self.markets, self.market = markets, market
+        self.symbol, self.listing_id = symbol, listing_id
+
+    def history(self) -> dict:
+        return self.markets.security(
+            self.market, self.symbol, self.listing_id, request_history=False,
+        )
+
+    def get_stock_context(self, symbol: str) -> dict[str, Any]:
+        if symbol != self.symbol:
+            raise PermissionError("AGENT_STOCK_SCOPE_REJECTED")
+        stock = self.history()
+        state = self.markets.state(self.market, track=False)
+        rows = stock["bars"]
+        cutoff = rows[-1]["date"] if rows else None
+        candidate = next(
+            (row for row in state["candidates"] if row["listing_id"] == self.listing_id), None,
+        )
+        if candidate:
+            candidate = {
+                **candidate, "normalized_score": candidate["score"],
+                "strategy_version": MODEL_VERSION, "source": state["source"],
+                "data_cutoff": candidate["as_of"], "signal_date": candidate["as_of"],
+                "reasons": ["市场样本内按复权动量与低波动评分"],
+            }
+        risk = self.markets.announcement_check(
+            self.market, symbol, self.listing_id, request=False,
+        )
+        blocking = list(risk["reason_codes"])
+        quote = stock["quote"]
+        if quote:
+            quote = {
+                "symbol": symbol, "current_price": quote["price"],
+                "quote_timestamp": quote["timestamp"], "source": quote["source"],
+                "data_quality": quote["coverage"],
+            }
+        else:
+            blocking.append("NO_VALIDATED_REALTIME_QUOTE")
+        guidance = stock["price_guidance"]
+        if guidance["state"] == "NO_RELIABLE_GUIDANCE":
+            blocking.append("NO_VALID_PRICE_PLAN")
+        if not stock["active"]:
+            blocking.append("FOREIGN_LISTING_INACTIVE")
+        if cutoff != stock["expected"]:
+            blocking.append("DAILY_INPUT_STALE")
+        if not candidate:
+            blocking.append("NOT_IN_CURRENT_CANDIDATES")
+        facts = ["日选分数为本市场样本内排名"]
+        if cutoff:
+            facts.append(f"{stock['currency']} 日线截至 {cutoff}，来源 {stock['source']}")
+        return _with_evidence({
+            "schema_version": 1, "market": self.market, "symbol": symbol,
+            "name": stock["name"], "currency": stock["currency"], "candidate": candidate,
+            "quote": quote, "event_risk": risk,
+            "price_guidance": guidance,
+            "input_cutoff": cutoff, "expected_session": stock["expected"],
+            "daily_status": "READY" if cutoff == stock["expected"] else "STALE_DATA",
+            "source": stock["source"], "supporting_facts": facts, "blocking_reasons": blocking,
+        }, observed_at=datetime.now(timezone.utc).isoformat())
+
+    def workflow_health(self) -> dict:
+        state = self.markets.state(self.market, track=False)
+        return {
+            "mode": state["market"], "status": "READY" if state["fresh"] else "STALE_DATA",
+            "calendar": {"session": state["session"], "expected_session": state["expected"]},
+            "stages": {
+                "daily": {"status": "READY" if state["fresh"] else "STALE_DATA",
+                          "input_cutoff": state["as_of"], "expected_session": state["expected"]},
+                "realtime": {
+                    "status": "ON_DEMAND", "ready": False,
+                    "source": "IEX 单交易所" if self.market == "US" else "港股公开快照",
+                },
+            },
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+        }
 
 
 def _with_evidence(payload: dict[str, Any], *, observed_at: str) -> dict[str, Any]:

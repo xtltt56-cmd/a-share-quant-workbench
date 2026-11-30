@@ -4,24 +4,35 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <title>A股量化交易工作台</title>
+  <title>股票量化研究工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23282e39'/%3E%3Cpath d='M8 23V15M16 23V9M24 23V5' stroke='%238da8ff' stroke-width='3'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/assets/workbench.css">
   <script src="/assets/echarts.min.js" defer></script>
   <script src="/assets/workbench.js" defer></script>
   <script src="/assets/agent.js" defer></script>
+  <script src="/assets/watchlist.js" defer></script>
+  <script src="/assets/foreign-markets.js" defer></script>
+  <script src="/assets/workspace-backup.js" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">跳到内容</a>
 <aside class="sidebar">
-  <a class="brand" href="/#overview" aria-label="量化工作台首页">
-    <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-    <span class="nav-text">量化工作台<small>A股研究</small></span>
-  </a>
+  <div class="brand">
+    <a class="brand-mark" href="#overview" aria-label="股票量化研究工作台首页"><i></i><i></i><i></i></a>
+    <div class="brand-caption">
+      <a class="nav-text" href="#overview">股票量化研究工作台</a>
+      <select id="market-switch" aria-label="选择股票市场">
+        <option value="CN">A股研究</option>
+        <option value="US">美股研究</option>
+        <option value="HK">港股研究</option>
+      </select>
+    </div>
+  </div>
   <nav aria-label="主导航">
     <a href="#overview" data-page="overview"><span data-icon="overview"></span><span class="nav-text">投资总览</span></a>
     <a href="#daily" data-page="daily"><span data-icon="daily"></span><span class="nav-text">日选研究</span></a>
     <a href="#monitor" data-page="monitor"><span data-icon="monitor"></span><span class="nav-text">盘中监控</span></a>
+    <a href="#watchlist" data-page="watchlist"><span data-icon="watchlist"></span><span class="nav-text">我的自选</span></a>
     <a href="#holdings" data-page="holdings"><span data-icon="holdings"></span><span class="nav-text">我的持仓</span></a>
     <a href="#models" data-page="models"><span data-icon="models"></span><span class="nav-text">模型观察</span></a>
     <a href="#agent" data-page="agent"><span data-icon="agent"></span><span class="nav-text">AI 分析</span></a>
@@ -31,11 +42,12 @@
   <button id="collapse-nav" class="collapse-nav" aria-label="折叠或展开导航" aria-expanded="true"><span data-icon="collapse"></span><span class="nav-text">收起导航</span></button>
 </aside>
 <div class="workspace">
-  <header class="topbar"><span id="breadcrumb">投资总览</span><div class="tools"><span id="connection" class="connection" role="status">正在连接</span><span id="top-cutoff" class="top-cutoff" title="日线数据截止">—</span><button id="density" class="icon-button" title="切换紧凑模式" aria-label="切换紧凑模式" aria-pressed="false"><span data-icon="density"></span></button><button id="theme" class="icon-button" title="切换深浅主题" aria-label="切换深浅主题" aria-pressed="false"><span data-icon="theme"></span></button></div></header>
+  <header class="topbar"><span id="breadcrumb">投资总览</span><div class="tools"><button id="open-security-search" type="button" aria-label="搜索股票"><span data-icon="search"></span>搜索股票</button><span id="connection" class="connection" role="status">正在连接</span><span id="top-cutoff" class="top-cutoff" title="日线数据截止">—</span><button id="density" class="icon-button" title="切换紧凑模式" aria-label="切换紧凑模式" aria-pressed="false"><span data-icon="density"></span></button><button id="theme" class="icon-button" title="切换深浅主题" aria-label="切换深浅主题" aria-pressed="false"><span data-icon="theme"></span></button></div></header>
   <main id="main" tabindex="-1">
     <div class="page-heading"><div><h1 id="page-title">投资总览</h1><p id="page-subtitle">先看数据状态，再看候选与价格。</p></div><button class="primary" id="refresh"><span data-icon="refresh"></span>刷新数据</button></div>
     <div id="alert" role="status" aria-live="polite"></div>
     <div class="agent-mode-banner"><span id="agent-mode-label">标准工作流 · 不调用 AI</span><a href="#agent">进入 AI 分析 →</a></div>
+    <section id="foreign-view" hidden aria-labelledby="page-title"></section>
 
     <section data-view="overview" aria-label="投资总览">
       <div id="overview-stats" class="stats"></div>
@@ -53,9 +65,17 @@
     </section>
 
     <section data-view="monitor" hidden>
-      <div class="toolbar"><label class="search"><span data-icon="search"></span><input id="monitor-search" placeholder="搜索股票名称或代码" aria-label="搜索监控" type="search"></label><select id="monitor-filter" aria-label="监控范围"><option value="all">全部监控</option><option value="daily">日选候选</option><option value="holdings">我的持仓</option><option value="watch">我的自选</option></select><span class="toolbar-note">15 秒同步</span></div>
+      <div class="toolbar"><label class="search"><span data-icon="search"></span><input id="monitor-search" placeholder="搜索股票名称或代码" aria-label="搜索监控" type="search"></label><select id="monitor-filter" aria-label="监控范围"><option value="all">全部监控</option><option value="daily">日选候选</option><option value="holdings">我的持仓</option><option value="watch">监控中的自选</option></select><span class="toolbar-note">15 秒同步</span></div>
       <article class="panel"><div class="panel-heading"><h2>行情与价格计划</h2><span id="session" class="badge"></span></div><div id="monitor-table" class="table-scroll"></div></article>
       <details class="help"><summary>监控状态说明</summary><p>“就绪”仅表示监控状态。指导是否可用仍取决于行情时间和数据质量。</p></details>
+    </section>
+
+    <section data-view="watchlist" aria-label="我的自选" hidden>
+      <article class="panel">
+        <div class="panel-heading"><h2>自选股票</h2><button id="watchlist-search" type="button">添加股票</button></div>
+        <p id="watchlist-message" class="muted" role="status"></p>
+        <div id="watchlist-items"></div>
+      </article>
     </section>
 
     <section data-view="holdings" hidden>
@@ -93,21 +113,75 @@
           <label id="agent-local-field">本地模型名称<input id="agent-local-model" maxlength="128" value="qwen3.5-local:9b-q4_k_m" autocomplete="off"></label>
         </div><div id="agent-cloud-fields" hidden><p class="quiet-note">主模型：DeepSeek V4.1 Flash（接口标识 deepseek-flash）。使用上方保存的密钥，或已有 DEEPSEEK_API_KEY。仅发送公开股票信息，不发送私人持仓或成交文件。</p><div class="form-grid"><label>每日费用上限（美元）<input id="agent-daily-budget" type="number" min="0" max="0.10" step="0.01" value="0"></label><label>每任务费用上限（美元）<input id="agent-task-budget" type="number" min="0" max="0.02" step="0.01" value="0"></label><label>本次实验累计上限（人民币）<input id="agent-experiment-budget" type="number" min="0" max="3" step="0.01" value="0"></label></div><label class="check-label"><input id="agent-payment" type="checkbox">确认上述费用限额（不代表立即开始测试）</label><label class="check-label"><input id="agent-generation" type="checkbox">核验连接后，确认启用收费分析 / 测试</label><p class="muted">累计实验额度不会跨日重置；重启保留已用及预留费用。取消不保证远端停止计费。保存设置和连接核验均不发送生成请求。</p></div>
         <div class="agent-actions"><button class="primary" type="submit">保存模式</button><button id="agent-probe" type="button">核验连接（不生成内容）</button></div></form>
-        <p id="agent-budget-usage" class="muted"></p><p id="agent-experiment-usage" class="muted"></p><p id="agent-connection-status" role="status"></p><p id="agent-settings-message" role="status" aria-live="polite"></p><p class="muted">试用阶段：尚未完成全部真实任务评测。不修改指导价、不下单、不自动转用云端。缺少模型或凭据时仍可使用标准工作流。</p>
+        <p id="agent-pricing" class="muted"></p><p id="agent-budget-usage" class="muted"></p><p id="agent-experiment-usage" class="muted"></p><p id="agent-connection-status" role="status"></p><p id="agent-settings-message" role="status" aria-live="polite"></p><p class="muted">试用阶段：尚未完成全部真实任务评测。不修改指导价、不下单、不自动转用云端。缺少模型或凭据时仍可使用标准工作流。</p>
       </article>
       <div id="system-stats" class="stats"></div><article class="panel"><div class="panel-heading"><h2>数据与连接</h2></div><div id="system-details"></div></article>
       <article class="panel"><div class="panel-heading"><div><h2>工作流健康状态</h2><p>按阶段核验；未接入券商或 AI 不会阻止人工辅助模式。</p></div><button id="workflow-retry" class="button secondary" disabled>重试日线任务</button></div><div id="workflow-retry-message" role="status"></div><div id="workflow-details" aria-live="polite"></div></article>
       <article class="panel exit-panel"><div><h2>安全退出</h2><p class="muted">停止工作台和受其管理的研究任务</p></div><button id="safe-exit">退出系统</button><p id="exit-message" role="status"></p></article>
     </section>
+    <section id="workspace-backup" class="panel" hidden aria-labelledby="workspace-backup-title">
+      <div class="panel-heading"><h2 id="workspace-backup-title">本地备份与恢复</h2></div>
+      <p class="muted">备份保存在项目的 <code>.runtime/workbench-backups</code>。确认恢复后，安全退出并重新打开工作台。</p>
+      <div class="toolbar">
+        <button id="workspace-backup-export" type="button">导出三地备份</button>
+        <label>备份归档<select id="workspace-backup-archives"></select></label>
+        <button id="workspace-backup-preview" type="button">预览恢复</button>
+        <button id="workspace-backup-confirm" type="button" hidden>确认下次启动时恢复</button>
+      </div>
+      <p id="workspace-backup-message" role="status"></p>
+    </section>
     <footer><span>研究辅助 · 人工执行</span><span>本地工作空间</span></footer>
   </main>
 </div>
 
+<dialog id="foreign-settlement-dialog" aria-labelledby="foreign-settlement-title">
+  <div class="drawer-heading"><h2 id="foreign-settlement-title">核对卖出交收</h2>
+    <button id="foreign-settlement-close" type="button">关闭</button></div>
+  <form id="foreign-settlement-form">
+    <label>券商实际交收日<input type="date" name="date"></label>
+    <p class="muted">日期留空时按已核验的交收日历估算。</p>
+    <button type="submit">预览差异</button>
+    <button id="foreign-settlement-confirm" type="button" hidden>确认更正</button>
+  </form>
+  <div id="foreign-settlement-message" role="status"></div>
+</dialog>
+
+<dialog id="security-search-dialog" aria-labelledby="security-search-title">
+  <div class="drawer-heading"><h2 id="security-search-title">搜索股票</h2><button id="close-security-search" class="icon-button" aria-label="关闭股票搜索"><span data-icon="close"></span></button></div>
+  <label class="search"><span data-icon="search"></span><input id="security-query" type="search" maxlength="80" placeholder="输入股票代码或简称" aria-label="股票代码或简称" autofocus></label>
+  <div class="toolbar"><p id="security-search-status" class="muted" role="status"></p><button id="refresh-security-catalog" type="button" hidden>更新名录</button></div>
+  <div id="security-results"></div>
+</dialog>
+
+<dialog id="foreign-stock-dialog" aria-labelledby="foreign-stock-title">
+  <div class="drawer-heading">
+    <h2 id="foreign-stock-title"></h2>
+    <button id="close-foreign-stock" class="icon-button" aria-label="关闭海外股票详情"><span data-icon="close"></span></button>
+  </div>
+  <button id="foreign-stock-favorite" type="button"></button>
+  <button id="foreign-stock-refresh" type="button" hidden>刷新个股</button>
+  <button id="foreign-stock-agent" type="button" hidden>加入 AI 分析</button>
+  <p id="foreign-stock-meta" class="muted"></p>
+  <p id="foreign-stock-note" class="muted" role="status"></p>
+  <div id="foreign-stock-chart" role="img" aria-label="股票不复权日 K 线与成交量"></div>
+  <section class="panel" aria-labelledby="foreign-price-heading">
+    <div class="panel-heading"><h3 id="foreign-price-heading">日线价格参考</h3></div>
+    <div id="foreign-stock-guidance"></div>
+  </section>
+  <section class="panel" aria-labelledby="foreign-disclosure-heading">
+    <div class="panel-heading"><h3 id="foreign-disclosure-heading">公告与风险</h3>
+      <button id="foreign-disclosure-refresh" type="button">核验公告</button></div>
+    <p id="foreign-disclosure-status" role="status" class="muted"></p>
+    <div id="foreign-disclosures"></div>
+  </section>
+</dialog>
+
 <dialog id="stock-dialog" aria-labelledby="stock-title">
   <div class="drawer-heading"><h2 id="stock-title"></h2><button id="close-stock" class="icon-button" aria-label="关闭股票详情"><span data-icon="close"></span></button></div>
   <div class="agent-detail-entry"><span>想核查规则以外的信息？</span><button id="stock-agent-entry" class="primary">加入 AI 分析 →</button></div>
-  <div id="stock-summary"></div><section id="price-plan" class="price-plan"></section>
+  <div id="stock-summary"></div><p id="stock-watch-message" class="muted" role="status"></p><section id="price-plan" class="price-plan"></section>
   <div class="chart-heading"><h3>历史日 K 线</h3><select id="chart-range" aria-label="K线范围"><option value="60">最近 60 条</option><option value="120" selected>最近 120 条</option><option value="252">最近 252 条</option><option value="600">最近 600 条</option></select></div>
+  <div class="toolbar"><button id="download-stock-history" type="button" hidden>补齐日线</button><p id="stock-history-status" class="muted" role="status"></p></div>
   <div id="stock-chart" role="img" aria-label="股票日K线与成交量图"></div><div id="chart-note" class="muted"></div><div id="stock-reasons"></div>
   <section class="evidence-panel"><div class="panel-heading"><h3>核验依据</h3><button id="stock-evidence-button">查看核验依据</button></div><p class="muted">后台事实摘要，不是 AI 预测；不会调用付费模型或提交委托。</p><div id="stock-evidence" aria-live="polite"></div></section>
 </dialog>

@@ -1,6 +1,8 @@
 "use strict";
 const $ = id => document.getElementById(id);
+const productName = document.title;
 const icons={
+  watchlist:'<path d="m12 3 2.7 5.5 6.1.9-4.4 4.3 1 6-5.4-2.8-5.4 2.8 1-6L3.2 9.4l6.1-.9z"/>',
   overview:'<path d="M4 13h6V4H4zM14 20h6V11h-6zM4 20h6v-3H4zM14 7h6V4h-6z"/>',
   daily:'<path d="M5 3v4M19 3v4M3 9h18M5 5h14a2 2 0 0 1 2 2v13H3V7a2 2 0 0 1 2-2Z"/><path d="m7 15 3-3 2 2 4-4 2 2"/>',
   monitor:'<path d="M3 12h4l2-5 4 10 2-5h6"/><path d="M4 4h16v16H4z"/>',
@@ -27,6 +29,8 @@ const zh = v => labels[v] || (v ? String(v).replace("AKShare / Sina","AKShare / 
 Object.assign(labels,{PUBLIC_RISK_EXPIRED:"公告检查超过有效期",PUBLIC_RISK_FUTURE_TIMESTAMP:"公告检查时间异常",PUBLIC_RISK_REFRESH_FAILED:"公告刷新失败，旧检查不能作为通过依据",CALENDAR_UNAVAILABLE:"缺少对应年份的正式交易日历",RUNNING:"正在刷新",SUCCESS:"已完成",RETRY_EXHAUSTED:"已达到重试上限",NOT_RUN:"尚未执行",NEEDS_ATTENTION:"需要核查",OPTIONAL:"可选连接",NOT_ENABLED:"未启用",NO_VALIDATED_REALTIME_QUOTE:"暂无通过核验的实时行情",NOT_IN_CURRENT_CANDIDATES:"不在当前日选范围",OK:"正常",PERMISSION_DENIED:"文件权限不足"});
 Object.assign(labels,{DAILY_INPUT_STALE:"日线输入未达到应完成交易日",DAILY_INPUT_FUTURE:"日线输入晚于当前已完成交易日",DAILY_UPDATE_FAILED:"日线更新未成功完成",PRICE_PLAN_NOT_APPLICABLE:"价格计划不在当前适用日",baostock:"BaoStock 日线数据"});
 Object.assign(labels,{PENDING:"等待后台补齐",RECOVERED:"已恢复完整批次",STALE_DAILY_INPUT:"该股票日线尚未补齐至目标交易日",PUBLIC_RISK_CLEARANCE_REQUIRED:"既往风险需以解除证据人工核验",CHECKPOINT_REJECTED:"任务检查点校验失败",CHECKPOINT_WRITE_FAILED:"任务检查点无法保存",FUTURE_DATA:"输入日期异常",MISSING:"缺少数据"});
+Object.assign(labels,{CHECKED:"标题及类别已核验",FOREIGN_LISTING_INACTIVE:"证券已移出当前名录",
+  FOREIGN_ANNOUNCEMENT_UNVERIFIED:"公告尚未完整核验",FOREIGN_ANNOUNCEMENT_REVIEW:"公告需要人工复核"});
 const riskZh = v => v==="UNKNOWN"?"检查未完成":zh(v);
 const time = value => {if(!value)return "暂无";const d=new Date(value);return isNaN(d) ? esc(value) : d.toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});};
 const badge = (text,state="") => '<span class="badge '+(["GOOD","FRESH","READY","CONDITIONS_MET","IN_ENTRY_RANGE","CLEAR"].includes(state)?"good":["FAILED","BLOCKED","RISK","RISK_ALERT","INVALIDATED"].includes(state)?"danger":["STALE","STALE_DATA","NO_RELIABLE_GUIDANCE","WAIT","WAIT_FOR_PRICE","PRICE_TOO_HIGH","REVIEW","UNKNOWN","PARTIAL","NOT_CHECKED","UPDATE_FAILED"].includes(state)?"warning":"")+'">'+esc(zh(text))+'</span>';
@@ -40,14 +44,69 @@ const eventRiskStatus = x => {const risk=x?.event_risk||{},level=risk.level||"NO
 let connected=false,lastRead=null,progress={};
 let state={},account={},guidance={},governance={},modelHealth={},workflow={},activeStock="",chart=null,chartRequest=0,evidenceRequest=0,refreshing=false,buyToken="",importToken="",lastFocus=null;
 const prefs={get(k, fallback){try{return JSON.parse(localStorage.getItem(k))??fallback;}catch{return fallback;}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch{}}};
-let watch = new Set(prefs.get("quant-watch",[]).filter(x=>/^[0-9]{6}$/.test(x)));
+const marketParam = new URLSearchParams(location.search).get("market");
+const marketPreference = marketParam || prefs.get("quant-market", "CN");
+const selectedMarket = ["CN", "US", "HK"].includes(marketPreference) ? marketPreference : "CN";
+$("market-switch").value = selectedMarket;
+if (marketParam) prefs.set("quant-market", selectedMarket);
+$("market-switch").onchange = () => {
+  const url = new URL(location.href);
+  url.searchParams.set("market", $("market-switch").value);
+  if (["#entry", "#import-section"].includes(url.hash)) url.hash = "holdings";
+  if (url.hash === "#agent-settings") url.hash = "system";
+  location.assign(url);
+};
+let watch = new Set();
+let activeSecurity = null;
 document.documentElement.dataset.theme=prefs.get("quant-theme","dark");
 document.body.classList.toggle("compact",prefs.get("quant-compact",false));
-const pageInfo={overview:["投资总览","先看数据状态，再看候选与价格。"],daily:["日选研究","比较候选分数、价格边界与适用日期。"],monitor:["盘中监控","核验行情时效与价格计划状态。"],holdings:["我的持仓","管理人工成交与券商导入快照。"],models:["模型观察","只用未来结果对证模型表现。"],agent:["AI 分析","联网补充研究，交叉核验规则与最新公开信息。"],system:["数据与系统","检查来源、时效和运行状态。"]};
-function route(){let page=location.hash.slice(1);if(["entry","import-section"].includes(page))page="holdings";if(page==="agent-settings")page="system";if(!pageInfo[page])page=location.pathname==="/advisory"?"holdings":"overview";document.querySelectorAll("[data-view]").forEach(el=>el.hidden=el.dataset.view!==page);document.querySelectorAll("[data-page]").forEach(el=>{el.classList.toggle("active",el.dataset.page===page);if(el.dataset.page===page)el.setAttribute("aria-current","page");else el.removeAttribute("aria-current");});$("page-title").textContent=$("breadcrumb").textContent=pageInfo[page][0];$("page-subtitle").textContent=pageInfo[page][1];document.title=pageInfo[page][0]+" · A股量化交易工作台";if(["#entry","#import-section","#agent-settings"].includes(location.hash))$(location.hash.slice(1)).scrollIntoView({behavior:"smooth"});else window.scrollTo({top:0,behavior:"instant"});}
+const pageInfo={watchlist:["我的自选","查看已收藏股票及可用行情。"],overview:["投资总览","先看数据状态，再看候选与价格。"],daily:["日选研究","比较候选分数、价格边界与适用日期。"],monitor:["盘中监控","核验行情时效与价格计划状态。"],holdings:["我的持仓","管理人工成交与券商导入快照。"],models:["模型观察","只用未来结果对证模型表现。"],agent:["AI 分析","联网补充研究，交叉核验规则与最新公开信息。"],system:["数据与系统","检查来源、时效和运行状态。"]};
+function route(){
+  let page = location.hash.slice(1);
+  if (["entry", "import-section"].includes(page)) page = "holdings";
+  if (page === "agent-settings") page = "system";
+  if (!pageInfo[page]) page = location.pathname === "/advisory" ? "holdings" : "overview";
+  const overseas = selectedMarket !== "CN";
+  document.body.classList.toggle("overseas-market", overseas);
+  const overseasSettings = overseas && location.hash === "#agent-settings";
+  document.querySelectorAll("[data-view]").forEach(el => {
+    el.hidden = el.dataset.view !== page || (overseas && page !== "agent" && !overseasSettings);
+  });
+  document.querySelectorAll("[data-page]").forEach(el => {
+    el.classList.toggle("active", el.dataset.page === page);
+    if (el.dataset.page === page) el.setAttribute("aria-current", "page");
+    else el.removeAttribute("aria-current");
+  });
+  $("page-title").textContent = $("breadcrumb").textContent = pageInfo[page][0];
+  $("page-subtitle").textContent = overseas ? "" : pageInfo[page][1];
+  const marketName = {CN:"A股", US:"美股", HK:"港股"}[selectedMarket];
+  document.title = pageInfo[page][0] + " · " + marketName + " · " + productName;
+  $("foreign-view").hidden = !overseas || page === "agent" || overseasSettings;
+  document.querySelector(".agent-mode-banner").hidden = overseas && page !== "agent";
+  if (overseas) window.renderForeignMarket?.(page);
+  if ((!overseas && ["#entry", "#import-section", "#agent-settings"].includes(location.hash))
+      || overseasSettings) {
+    $(location.hash.slice(1)).scrollIntoView({behavior:"smooth"});
+  } else window.scrollTo({top:0, behavior:"instant"});
+}
 window.addEventListener("hashchange",route);route();
 async function api(path,body,header){const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),20000);try{const response=await fetch(path,{cache:"no-store",signal:controller.signal,...(body!==undefined?{method:"POST",headers:{"Content-Type":"application/json","X-Quant-Workbench-Request":header||"manual-advisory"},body:JSON.stringify(body)}:{})});const result=await response.json();if(!response.ok)throw Error(result.notice_zh||"请求未完成，请检查数据或重新预览");return result;}finally{clearTimeout(timeout);}}
-function renderDaily(){const query=$("daily-search").value.trim().toLowerCase();let rows=[...(state.official_daily_candidates||[])].filter(x=>(String(x.name)+x.symbol).toLowerCase().includes(query)&&(!$("daily-plan").checked||(present(x.price_guidance?.entry_lower)&&present(x.price_guidance?.entry_upper))));if($("daily-sort").value==="symbol")rows.sort((a,b)=>a.symbol.localeCompare(b.symbol));else rows.sort((a,b)=>Number(b.normalized_score)-Number(a.normalized_score));$("daily-count").textContent=rows.length+" 只候选";$("daily-description").textContent=(state.daily_data_notice_zh||"本系统策略生成的日线候选")+" · 截止 "+(state.daily_data_cutoff||"暂无");$("daily-table").innerHTML=table(["股票名称 / 代码","候选分数","参考买入区间","价格指导","公告风险","信号日期","操作"],rows.map(x=>[
+function dailyPoolCaption(){
+  const input = workflow.stages?.daily?.refresh?.input_summary;
+  if(!input?.symbols?.length)return "范围为本机日线证券池，等待本轮覆盖统计";
+  const labels = {FAILED:"更新失败",MISSING:"缺少日线",STALE_DATA:"日线过期",
+    FUTURE_DATA:"日期超前",INSUFFICIENT_HISTORY:"历史长度不足"};
+  const counts = {};
+  for(const row of input.symbols){
+    if(row.symbol!=="000300")counts[row.status]=(counts[row.status]||0)+1;
+  }
+  const total = Object.values(counts).reduce((sum,count)=>sum+count,0);
+  const excluded = Object.entries(counts).filter(([status])=>status!=="FRESH")
+    .map(([status,count])=>(labels[status]||zh(status))+" "+count+" 只");
+  return "本机日线池 "+total+" 只，输入达标 "+(counts.FRESH||0)+" 只"
+    +(excluded.length?"，"+excluded.join("、"):"");
+}
+function renderDaily(){const query=$("daily-search").value.trim().toLowerCase();let rows=[...(state.official_daily_candidates||[])].filter(x=>(String(x.name)+x.symbol).toLowerCase().includes(query)&&(!$("daily-plan").checked||(present(x.price_guidance?.entry_lower)&&present(x.price_guidance?.entry_upper))));if($("daily-sort").value==="symbol")rows.sort((a,b)=>a.symbol.localeCompare(b.symbol));else rows.sort((a,b)=>Number(b.normalized_score)-Number(a.normalized_score));$("daily-count").textContent=rows.length+" 只候选";$("daily-description").textContent=(state.daily_data_notice_zh||"本系统策略生成的日线候选")+" · 截止 "+(state.daily_data_cutoff||"暂无")+" · "+dailyPoolCaption();$("daily-table").innerHTML=table(["股票名称 / 代码","候选分数","参考买入区间","价格指导","公告风险","信号日期","操作"],rows.map(x=>[
   stockButton(x),
   '<div class="score-line"><strong>'+number(x.normalized_score)+'</strong><span class="score-meter"><i style="width:'+Math.max(0,Math.min(100,Number(x.normalized_score)||0))+'%"></i></span></div>',
   esc(range(x.price_guidance)),
@@ -103,7 +162,10 @@ function renderState(){
   if(daily.some(x=>x.signal_stale))items.push(["日选等待更新","过期候选仅供回看","#daily","查看"]);
   if(guided<daily.length)items.push(["指导区间不完整",(daily.length-guided)+" 只候选缺少区间","#daily","查看"]);
   if((risk.blocked_count||0)+(risk.review_count||0)>0)items.push(["公告需要人工核查",((risk.blocked_count||0)+(risk.review_count||0))+" 只股票触发标题级风险规则","#daily","查看"]);
-  if((risk.unknown_count||0)>0||["UPDATE_FAILED","NOT_CONFIGURED","PARTIAL"].includes(risk.status))items.push(["公告检查未全部完成",(risk.unknown_count||0)+" 只股票尚未确认","#system","检查"]);
+  if((risk.unknown_count||0)>0||["UPDATE_FAILED","NOT_CONFIGURED","PARTIAL"].includes(risk.status))items.push(["公告检查未全部完成",[
+    risk.expired_count?risk.expired_count+" 条检查过期":"",
+    risk.unknown_count?risk.unknown_count+" 只尚未确认":"",
+  ].filter(Boolean).join("，")||risk.notice_zh||"请核验公告来源","#system","检查"]);
   if(!(account.positions||[]).length)items.push(["登记实际持仓","当前本机账本为空","#entry","登记"]);
   const shown=items.length?items:[["暂无额外待处理","仍需核对有效日期","#system","状态"]];
   $("attention-count").textContent=items.length?items.length+" 项":"已检查";
@@ -111,7 +173,7 @@ function renderState(){
   const stale=present(state.stale_quote_count)?Number(state.stale_quote_count):monitor.filter(x=>x.data_quality==="STALE").length;
   $("risk-summary").innerHTML='<div class="risk-row"><span class="risk-label"><i class="'+(quality==="GOOD"?"good":"warning")+'"></i>行情质量</span>'+badge(quality,quality)+'</div>'+ '<div class="risk-row"><span class="risk-label"><i class="'+(stale?"danger":"good")+'"></i>过期报价</span><strong>'+number(stale,0)+' 条</strong></div>'+'<div class="risk-row"><span class="risk-label"><i class="'+((risk.blocked_count||risk.review_count||risk.unknown_count)?"warning":"good")+'"></i>公告风险</span><strong>'+number((risk.blocked_count||0)+(risk.review_count||0),0)+' 只需核查</strong></div>'+ '<div class="risk-row"><span class="risk-label"><i class="warning"></i>执行方式</span><span>仅人工下单</span></div>';
   $("overview-freshness").innerHTML='<div class="status-row"><span>日线数据截止</span><strong>'+esc(cutoff)+'</strong></div><div class="status-row"><span>最后更新时间</span><strong>'+time(state.last_update||state.updated_at)+'</strong></div><div class="status-row"><span>当前数据源</span><strong>'+esc(zh(state.active_source||state.active_provider))+'</strong></div>';
-  $("overview-model").innerHTML='<div class="model-record"><div><strong>'+esc(governance.champion_id||"暂无已登记冠军")+'</strong><small>当前冠军</small></div><div><strong>'+esc(zh(governance.state))+'</strong><small>治理状态</small></div><div><strong>'+number(governance.audit_count,0)+'</strong><small>审计事件</small></div></div><div class="status-row"><span>对证原则</span><strong>只比较未来结果</strong></div>';
+  $("overview-model").innerHTML='<div class="model-record"><div><strong>'+esc(governance.champion_id||"暂无已登记冠军")+'</strong><small>治理登记模型</small></div><div><strong>'+esc(zh(governance.state))+'</strong><small>治理状态</small></div><div><strong>'+number(governance.audit_count,0)+'</strong><small>审计事件</small></div></div><div class="status-row"><span>对证原则</span><strong>只比较未来结果</strong></div>';
   $("system-stats").innerHTML=stat("当前数据源",zh(state.active_source||state.active_provider))+stat("行情总数",number(state.quote_count,0))+stat("过期行情数",number(state.stale_quote_count,0))+stat("故障切换",number(state.fallback_count,0)+" 次");
   $("system-details").innerHTML=def("数据源类别",state.source_class==="PUBLIC DATA SOURCE"?"公开数据源":zh(state.source_class))+def("最后更新时间",time(state.last_update||state.updated_at))+def("日线数据截止",state.daily_data_cutoff)+def("日线数据状态",zh(state.daily_data_status))+def("数据年龄",present(state.data_age_seconds)?number(state.data_age_seconds,0)+" 秒":"暂无")+def("请求延迟",present(state.latency_ms)?number(state.latency_ms,0)+" 毫秒":"暂无")+def("连续更新",state.continuous_updates?"是":"否")+def("最近异常",state.last_error?zh(state.last_error):"无已报告异常");
   $("overview-freshness").innerHTML+=def("日线状态",zh(state.daily_data_status))+def("行情缓存说明",state.data_quality==="GOOD"?"行情已通过质量核验":"缓存报价不可视为实时行情；休市不会使旧缓存恢复有效");
@@ -122,10 +184,22 @@ function renderState(){
 function positionsTable(rows){return table(["股票","总数量（股）","可用数量","成本价"],rows.map(x=>[stockButton(x),number(x.total_quantity,0),number(x.available_quantity,0),number(x.average_cost)]));}
 function renderAccount(){renderAllocation();$("account-stats").innerHTML=stat("本机账本现金",number(account.cash),"元 · 非券商实时资金")+stat("已实现盈亏",number(account.realized_pnl),"元 · 仅依据完整登记")+stat("本机持仓",(account.positions||[]).length+" 只")+stat("券商快照",(account.imported_account_snapshot?.positions||[]).length+" 只");$("holding-table").innerHTML=positionsTable(account.positions||[]);const imported=account.imported_account_snapshot;$("imported-date").textContent=imported?("来源："+imported.source_name+" · 截至 "+imported.as_of):"尚未确认导入券商持仓快照";$("imported-table").innerHTML=positionsTable(imported?.positions||[]);$("holding-plans").innerHTML=(account.price_guidance||[]).map(g=>'<div class="quiet-note"><strong>'+esc(g.name||g.symbol)+'</strong> · '+badge(g.state,g.state)+'<div class="status-row"><span>公告风险</span><strong>'+esc(riskZh(g.event_risk?.level||"NOT_CHECKED"))+'</strong></div><div class="status-row"><span>保护价</span><strong>'+number(g.protection_price)+'</strong></div><div class="status-row"><span>减仓区间</span><strong>'+number(g.reduce_lower)+' – '+number(g.reduce_upper)+'</strong></div><div class="status-row"><span>建议卖出</span><strong>'+number(g.suggested_sell_quantity,0)+' 股</strong></div><small>'+esc(g.notice_zh||"")+'</small></div>').join("");$("guidance").innerHTML=def("当前结论",guidance.action_zh||zh(guidance.state||"INSUFFICIENT_DATA"))+def("依据",guidance.explanation_zh||(guidance.reason_codes||[]).map(zh).join("；")||"暂无可核验的指导上下文")+def("数据截止",guidance.evidence_cutoff||"暂无")+def("人工执行",guidance.notice_zh||"所有成交由用户在券商客户端完成");}
 function progressPanel(){
+  const settlementLabels={
+    REFRESHED_OUTCOME_NOT_READY:"结果数据尚未通过核验",OUTCOME_CONFLICT:"结果记录冲突",
+    OUTCOME_ADJUSTMENT_CONFLICT:"收盘价与交易所涨跌幅口径冲突",
+    MISSING:"缺少结果数据",SUSPENDED:"停牌",STALE:"结果数据过期",CONFLICT:"结果口径冲突",
+  };
+  const reasons=Object.entries(progress.settlement_reasons||{}).map(
+    ([code,count])=>(settlementLabels[code]||code)+" "+number(count)+" 条"
+  );
   if(progress.status!=="OK")return '<div class="notice">'+esc(progress.notice_zh||"前瞻进度尚未读取")+'</div>';
-  return '<div class="stats">'+stat("已记录预测",progress.prediction_count)+stat("等待到期",progress.waiting_count)+stat("到期待结算",progress.overdue_count)+stat("已完成对证",progress.settled_count)+'</div>'+def("最近预测",time(progress.latest_prediction_at))+def("模型版本数",progress.model_count)+def("证据口径",progress.notice_zh)+(progress.overdue_count?'<div class="notice">存在到期未结算记录，需核验结算任务和结果数据；当前不能据此判定模型成熟。</div>':'');
+  return '<div class="stats">'+stat("已记录预测",progress.prediction_count)+stat("等待到期",progress.waiting_count)+stat("到期待结算",progress.overdue_count)+stat("已完成对证",progress.settled_count)+'</div>'+def("最近预测",time(progress.latest_prediction_at))+def("最近结算",time(progress.latest_settlement_at))
+    +def("模型版本数",progress.model_count)
+    +def("近期未采集",progress.missed_sessions?.join("、")||"暂无记录")
+    +def("结算阻塞",reasons.join("；")||(progress.overdue_count?"等待核验":"暂无"))
+    +def("证据口径",progress.notice_zh)+(progress.overdue_count?'<div class="notice">存在到期未结算记录，需核验结算任务和结果数据；当前不能据此判定模型成熟。</div>':'');
 }
-function renderModels(){$("models").innerHTML=progressPanel()+'<div class="model-record"><div><strong>'+esc(governance.champion_id||"暂无已登记冠军")+'</strong><small>当前冠军</small></div><div><strong>'+esc(zh(governance.state))+'</strong><small>治理状态</small></div><div><strong>'+number(governance.audit_count,0)+'</strong><small>审计事件</small></div></div>'+def("模型记录",zh(modelHealth.model_status))+def("数据验证",zh(modelHealth.data_status))+def("预测对证成绩","接口尚未提供可比较的成绩明细")+def("晋级规则","仅使用预测后的未来数据；由人工审核批准");}
+function renderModels(){$("models").innerHTML=progressPanel()+'<div class="model-record"><div><strong>'+esc(governance.champion_id||"暂无已登记冠军")+'</strong><small>治理登记模型</small></div><div><strong>'+esc(zh(governance.state))+'</strong><small>治理状态</small></div><div><strong>'+number(governance.audit_count,0)+'</strong><small>审计事件</small></div></div>'+def("模型记录",zh(modelHealth.model_status))+def("数据验证",zh(modelHealth.data_status))+def("预测对证成绩","接口尚未提供可比较的成绩明细")+def("晋级规则","仅使用预测后的未来数据；由人工审核批准");}
 function renderWorkflow(){
   const s=workflow.stages||{},d=s.daily||{},r=d.refresh||{};
   $("workflow-retry").disabled=!["FAILED","RETRY_EXHAUSTED","BLOCKED"].includes(r.status)||r.error_code==="CHECKPOINT_REJECTED";
@@ -137,7 +211,14 @@ function renderWorkflow(){
     ["公告风险",badge(s.public_risk?.status,s.public_risk?.status),esc(s.public_risk?.notice_zh||"暂无核验说明")],
     ["分析 Agent",badge(s.agent?.status,s.agent?.status),esc(s.agent?.notice_zh||"尚未接入真实语言模型")],
     ["券商只读连接",badge(s.broker_read_only?.status,s.broker_read_only?.status),"人工辅助模式不要求开通 QMT；本系统不会提交委托"]
-  ])+def("必要日线覆盖",r.input_summary?((r.input_summary.symbols||[]).filter(x=>x.status==="FRESH").length+" / "+(r.input_summary.symbols||[]).length+" 只已达到完整输入条件；失败 "+(r.input_summary.symbols_failed||0)+" 只"):"等待后台首次核验")+def("本次核验时间",time(workflow.observed_at));
+  ])+def("优先报价覆盖",s.realtime?.priority_required
+    ?s.realtime.priority_fresh+" / "+s.realtime.priority_required+" 只符合时效要求"
+    :"暂无优先标的")
+    +def("行情请求耗时","优先报价 "+number(s.realtime?.priority_request_ms)
+    +" ms · 全市场 "+number(s.realtime?.full_market_request_ms)+" ms")
+    +def("必要日线覆盖",r.input_summary?((r.input_summary.symbols||[]).filter(x=>x.status==="FRESH").length+" / "+(r.input_summary.symbols||[]).length+" 只已达到完整输入条件；失败 "+(r.input_summary.symbols_failed||0)+" 只"):"等待后台首次核验")+def("交易日历",workflow.calendar?.coverage_warning
+    ?"正式日历仅覆盖未来 "+number(workflow.calendar.lookahead_sessions)+" 个交易日，请检查新版日历"
+    :workflow.calendar?.version)+def("本次核验时间",time(workflow.observed_at));
 }
 async function load(){
   if(refreshing)return;refreshing=true;
@@ -173,15 +254,15 @@ function syncPreferenceButtons(){$("theme").setAttribute("aria-pressed",String(d
 $("theme").onclick=()=>{const theme=document.documentElement.dataset.theme==="dark"?"light":"dark";document.documentElement.dataset.theme=theme;prefs.set("quant-theme",theme);syncPreferenceButtons();if($("stock-dialog").open)loadChart();};
 $("density").onclick=()=>{document.body.classList.toggle("compact");prefs.set("quant-compact",document.body.classList.contains("compact"));syncPreferenceButtons();};
 syncPreferenceButtons();
-function mergedStock(symbol){const daily=(state.official_daily_candidates||[]).find(x=>x.symbol===symbol)||{},monitor=(state.intraday_monitor||[]).find(x=>x.symbol===symbol)||{},holding=(account.positions||[]).find(x=>x.code===symbol)||{},imported=(account.imported_account_snapshot?.positions||[]).find(x=>x.code===symbol)||{};return {...imported,...holding,...daily,...monitor,symbol,name:monitor.name||daily.name||holding.name||imported.name||symbol,price_guidance:monitor.price_guidance||daily.price_guidance};}
-function renderStock(){const x=mergedStock(activeStock),g=x.price_guidance||{},risk=x.event_risk||{},events=risk.events||[];$("stock-title").textContent=x.name+" · "+activeStock;$("stock-summary").innerHTML='<button class="watch-button" id="toggle-watch">'+(watch.has(activeStock)?"★ 已加入自选":"☆ 加入自选")+'</button>'+def("最新可用行情",number(x.current_price??x.last))+def("行情时间",time(x.quote_timestamp))+def("日选信号日期",x.signal_date||"不在本期日选")+def("数据质量",zh(x.data_quality))+def("公告风险",riskZh(risk.level||"NOT_CHECKED"))+def("公告检查时间",time(risk.checked_at));$("toggle-watch").onclick=()=>{watch.has(activeStock)?watch.delete(activeStock):watch.add(activeStock);prefs.set("quant-watch",[...watch].slice(0,200));renderStock();renderState();};
+function mergedStock(symbol){const daily=(state.official_daily_candidates||[]).find(x=>x.symbol===symbol)||{},monitor=(state.intraday_monitor||[]).find(x=>x.symbol===symbol)||{},holding=(account.positions||[]).find(x=>x.code===symbol)||{},imported=(account.imported_account_snapshot?.positions||[]).find(x=>x.code===symbol)||{};return {...imported,...holding,...daily,...monitor,symbol,name:activeSecurity?.name||monitor.name||daily.name||holding.name||imported.name||symbol,price_guidance:monitor.price_guidance||daily.price_guidance};}
+function renderStock(){const x=mergedStock(activeStock),g=x.price_guidance||{},risk=x.event_risk||{},events=risk.events||[];$("stock-title").textContent=x.name+" · "+activeStock;$("stock-summary").innerHTML='<button class="watch-button" id="toggle-watch">'+(window.quantWatchlist?.has(activeStock,activeSecurity?.exchange)?"★ 已加入自选":"☆ 加入自选")+'</button>'+def("最新可用行情",number(x.current_price??x.last))+def("行情时间",time(x.quote_timestamp))+def("日选信号日期",x.signal_date||"不在本期日选")+def("数据质量",zh(x.data_quality))+def("公告风险",riskZh(risk.level||"NOT_CHECKED"))+def("公告检查时间",time(risk.checked_at));$("toggle-watch").onclick=()=>window.quantWatchlist?.toggle(activeStock,activeSecurity);
 const lo=Number(g.entry_lower),hi=Number(g.entry_upper),max=Number(g.maximum_acceptable_price),invalid=Number(g.invalidation_price);let track="";if([lo,hi,max,invalid].every(Number.isFinite)&&invalid>0&&invalid<lo&&lo<=hi&&hi<=max&&max>invalid){const span=max-invalid;const current=x.current_price??x.last;const validQuote=quoteUsable(x)&&planApplies(g);track='<div class="price-track" title="从失效价到最高可接受价；蓝色为参考买入区间"><span class="price-zone" style="left:'+((lo-invalid)/span*100)+'%;width:'+((hi-lo)/span*100)+'%"></span>'+(validQuote?'<span class="price-marker" title="当前有效行情 '+number(current)+'" style="left:'+Math.max(0,Math.min(100,(Number(current)-invalid)/span*100))+'%"></span>':'')+'</div>';}
 $("price-plan").innerHTML='<h3>价格指导</h3><p>'+planStatus(x)+'</p>'+track+'<div class="plan-values"><div><small>参考买入区间</small><strong>'+esc(range(g))+'</strong></div><div><small>最高可接受价</small><strong>'+number(g.maximum_acceptable_price)+'</strong></div><div><small>失效价</small><strong>'+number(g.invalidation_price)+'</strong></div></div>'+def("适用日期",g.valid_for||g.valid_for_date||g.calculation_date||"以已有计划记录为准")+def("说明",(g.reason_codes||[]).map(zh).join("；")||(!g.entry_lower?"尚未提供可靠价格计划":"供人工核对；仍需核验当前行情与计划有效性"));
 const current=x.current_price??x.last;
 $("price-plan").innerHTML+=def("当前相对区间",!quoteUsable(x)?"行情未通过实时核验，暂不判断":!planApplies(g)?"计划不在当前适用日或缺少日期，暂不判断":!present(g.entry_lower)||!present(g.entry_upper)?"缺少参考区间":Number(current)<lo?"低于参考区间":Number(current)>hi?"高于参考区间":"位于参考区间")+def("本页成功读取",time(lastRead));
 $("stock-reasons").innerHTML='<div class="quiet-note"><h3>候选依据</h3>'+((x.reasons||[]).length?(x.reasons||[]).map(s=>'<p>'+esc(s)+'</p>').join(""):'<p>暂无已记录的候选理由</p>')+'</div><div class="quiet-note"><h3>近期公告</h3>'+(events.length?events.map(e=>'<p><a href="'+esc(e.source_url)+'" target="_blank" rel="noopener noreferrer">'+esc(e.title)+'</a> <small>'+time(e.announced_at)+' · '+esc(zh(e.level))+'</small></p>').join(""):'<p>当前检查窗口内暂无已记录公告，或公告检查尚未完成。</p>')+'</div>'+def("策略版本",x.strategy_version||"暂无");}
-document.addEventListener("click",e=>{const target=e.target.closest("[data-stock]");if(!target)return;lastFocus=target;activeStock=target.dataset.stock;evidenceRequest++;$("stock-evidence").textContent="点击查看当前数据与限制；输入变化后请重新核验。";$("stock-evidence-button").disabled=false;renderStock();$("stock-dialog").showModal();loadChart();});
-$("close-stock").onclick=()=>$("stock-dialog").close();$("stock-dialog").addEventListener("close",()=>{chartRequest++;evidenceRequest++;if(chart){chart.dispose();chart=null;}if(lastFocus?.isConnected)lastFocus.focus();});$("chart-range").onchange=loadChart;
+document.addEventListener("click",e=>{const target=e.target.closest("[data-stock]");if(!target)return;lastFocus=target;activeStock=target.dataset.stock;activeSecurity=target.dataset.exchange?{exchange:target.dataset.exchange,name:target.dataset.stockName}:null;$("stock-watch-message").textContent="";$("stock-history-status").textContent="";evidenceRequest++;$("stock-evidence").textContent="点击查看当前数据与限制；输入变化后请重新核验。";$("stock-evidence-button").disabled=false;renderStock();$("stock-dialog").showModal();loadChart();});
+$("close-stock").onclick=()=>$("stock-dialog").close();$("stock-dialog").addEventListener("close",()=>{chartRequest++;evidenceRequest++;if(chart){chart.dispose();chart=null;}if(lastFocus?.isConnected)lastFocus.focus();});$("chart-range").onchange=()=>{$("stock-history-status").textContent="";loadChart();};
 $("stock-evidence-button").onclick=async()=>{
   const button=$("stock-evidence-button"),symbol=activeStock,request=++evidenceRequest;
   button.disabled=true;$("stock-evidence").textContent="正在读取本地核验依据…";
@@ -194,7 +275,7 @@ $("stock-evidence-button").onclick=async()=>{
   }catch(e){if(request===evidenceRequest)$("stock-evidence").textContent="核验依据读取失败；请稍后重试，不视为通过。";}
   finally{if(request===evidenceRequest)button.disabled=false;}
 };
-async function loadChart(){const request=++chartRequest;$("chart-note").textContent="正在读取本地日线…";if(chart){chart.dispose();chart=null;}$("stock-chart").innerHTML="";try{const data=await api("/api/stocks/history?symbol="+encodeURIComponent(activeStock)+"&limit="+$("chart-range").value);if(request!==chartRequest||!$("stock-dialog").open)return;const bars=data.bars||[];$("chart-note").textContent=data.notice_zh+" · "+(data.source||"未知来源")+" · "+(data.data_version||"")+" · "+bars.length+" 条";if(!bars.length){$("stock-chart").innerHTML=empty("暂无本地日线");return;}if(!window.echarts){$("stock-chart").innerHTML=empty("图表资源加载失败，请刷新页面");return;}chart=echarts.init($("stock-chart"));const dark=document.documentElement.dataset.theme==="dark",text=dark?"#a3b0c4":"#738096",line=dark?"#2b3b50":"#e6ebf1";chart.setOption({animation:false,legend:{data:["日K线","MA20","MA60"],textStyle:{color:text},top:0},tooltip:{trigger:"axis",confine:true},axisPointer:{link:[{xAxisIndex:"all"}]},grid:[{left:55,right:15,top:32,height:"51%"},{left:55,right:15,top:"70%",height:"14%"}],xAxis:[{type:"category",data:bars.map(x=>x.date),axisLabel:{color:text},axisLine:{lineStyle:{color:line}}},{type:"category",gridIndex:1,data:bars.map(x=>x.date),axisLabel:{show:false},axisLine:{show:false}}],yAxis:[{scale:true,axisLabel:{color:text},splitLine:{lineStyle:{color:line}}},{scale:true,gridIndex:1,axisLabel:{show:false},splitLine:{show:false}}],dataZoom:[{type:"inside",xAxisIndex:[0,1]},{type:"slider",xAxisIndex:[0,1],bottom:0,height:16,borderColor:line}],series:[{name:"日K线",type:"candlestick",data:bars.map(x=>[x.open,x.close,x.low,x.high]),itemStyle:{color:"#d94d5d",color0:"#19876f",borderColor:"#d94d5d",borderColor0:"#19876f"}},...[20,60].map(period=>({name:"MA"+period,type:"line",symbol:"none",lineStyle:{width:1,color:period===20?"#bb913b":"#8a77ca"},data:bars.map((x,i)=>i<period-1?null:bars.slice(i-period+1,i+1).reduce((sum,b)=>sum+b.close,0)/period)})),{name:"成交量（股）",type:"bar",xAxisIndex:1,yAxisIndex:1,data:bars.map(x=>({value:x.volume,itemStyle:{color:x.close>=x.open?"#d94d5d66":"#19876f66"}}))}]});}catch(e){if(request===chartRequest)$("chart-note").textContent="本地日线读取失败，请稍后重试。";}}
+async function loadChart(){const request=++chartRequest;$("chart-note").textContent="正在读取本地日线…";$("download-stock-history").hidden=true;if(chart){chart.dispose();chart=null;}$("stock-chart").innerHTML="";try{const data=await api("/api/stocks/history?symbol="+encodeURIComponent(activeStock)+"&limit="+$("chart-range").value+(activeSecurity?.exchange?"&exchange="+encodeURIComponent(activeSecurity.exchange):""));if(request!==chartRequest||!$("stock-dialog").open)return;const bars=data.bars||[];$("chart-note").textContent=data.notice_zh+" · "+(data.source||"未知来源")+" · "+(data.data_version||"")+" · "+bars.length+" 条"+(data.end_date?" · 截止 "+data.end_date:"");$("download-stock-history").hidden=bars.length>=Number($("chart-range").value);if(!bars.length){$("stock-chart").innerHTML=empty("暂无本地日线");return;}if(!window.echarts){$("stock-chart").innerHTML=empty("图表资源加载失败，请刷新页面");return;}chart=echarts.init($("stock-chart"));const dark=document.documentElement.dataset.theme==="dark",text=dark?"#a3b0c4":"#738096",line=dark?"#2b3b50":"#e6ebf1";chart.setOption({animation:false,legend:{data:["日K线","MA20","MA60"],textStyle:{color:text},top:0},tooltip:{trigger:"axis",confine:true},axisPointer:{link:[{xAxisIndex:"all"}]},grid:[{left:55,right:15,top:32,height:"51%"},{left:55,right:15,top:"70%",height:"14%"}],xAxis:[{type:"category",data:bars.map(x=>x.date),axisLabel:{color:text},axisLine:{lineStyle:{color:line}}},{type:"category",gridIndex:1,data:bars.map(x=>x.date),axisLabel:{show:false},axisLine:{show:false}}],yAxis:[{scale:true,axisLabel:{color:text},splitLine:{lineStyle:{color:line}}},{scale:true,gridIndex:1,axisLabel:{show:false},splitLine:{show:false}}],dataZoom:[{type:"inside",xAxisIndex:[0,1]},{type:"slider",xAxisIndex:[0,1],bottom:0,height:16,borderColor:line}],series:[{name:"日K线",type:"candlestick",data:bars.map(x=>[x.open,x.close,x.low,x.high]),itemStyle:{color:"#d94d5d",color0:"#19876f",borderColor:"#d94d5d",borderColor0:"#19876f"}},...[20,60].map(period=>({name:"MA"+period,type:"line",symbol:"none",lineStyle:{width:1,color:period===20?"#bb913b":"#8a77ca"},data:bars.map((x,i)=>i<period-1?null:bars.slice(i-period+1,i+1).reduce((sum,b)=>sum+b.close,0)/period)})),{name:"成交量（股）",type:"bar",xAxisIndex:1,yAxisIndex:1,data:bars.map(x=>({value:x.volume,itemStyle:{color:x.close>=x.open?"#d94d5d66":"#19876f66"}}))}]});}catch(e){if(request===chartRequest)$("chart-note").textContent="本地日线读取失败，请稍后重试。";}}
 window.addEventListener("resize",()=>chart?.resize());
 $("code").addEventListener("input",()=>{const x=mergedStock($("code").value);if(x.name!==$("code").value)$("name").value=x.name;});
 function invalidateBuy(){buyToken="";$("buy-confirm").hidden=true;$("buy-preview").textContent="";}
@@ -211,4 +292,7 @@ function renderAllocation(){const rows=(account.positions||[]).map(x=>({...x,cos
 function updateNav(){const collapsed=document.body.classList.contains("nav-collapsed");$("collapse-nav").setAttribute("aria-expanded",String(!collapsed));document.querySelectorAll("[data-page]").forEach(el=>el.title=pageInfo[el.dataset.page][0]);}
 document.body.classList.toggle("nav-collapsed",prefs.get("quant-nav-collapsed",false));updateNav();
 $("collapse-nav").onclick=()=>{document.body.classList.toggle("nav-collapsed");prefs.set("quant-nav-collapsed",document.body.classList.contains("nav-collapsed"));updateNav();chart?.resize();};
-load();setInterval(()=>{if(!document.hidden)load();},15000);
+if (selectedMarket === "CN") {
+  load();
+  setInterval(() => { if (!document.hidden) load(); }, 15000);
+}

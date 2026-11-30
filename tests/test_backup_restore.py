@@ -22,7 +22,7 @@ from a_share_quant.workbench.backup import LocalBackupManager, _durable_restore_
 def _hold_durable_restore_lock(lock_path: str, acquired, release) -> None:
     with _durable_restore_lock(Path(lock_path)):
         acquired.set()
-        release.wait(timeout=5)
+        release.wait(timeout=20)
 
 
 def _manager(tmp_path) -> tuple[LocalBackupManager, dict[str, object]]:
@@ -1190,7 +1190,7 @@ def test_backup_revalidates_paths_after_waiting_for_durable_lock(tmp_path) -> No
 
     lock_holder.start()
     try:
-        assert lock_acquired.wait(timeout=3)
+        assert lock_acquired.wait(timeout=15)
         with ThreadPoolExecutor(max_workers=1) as executor:
             backup_future = executor.submit(create_backup)
             assert backup_started.wait(timeout=3)

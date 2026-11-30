@@ -3,13 +3,14 @@ param(
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [ValidateSet('Online', 'Portable', 'Both')][string]$Flavor = 'Both',
-    [string]$PythonInstallerPath = ''
+    [string]$PythonPackagePath = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$sourceMetadata = Get-Content -LiteralPath (Join-Path $repoRoot 'VERSION.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $outputRoot = [IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
 $payloadItems = @(
@@ -23,6 +24,7 @@ $payloadItems = @(
     'pyproject.toml',
     'config',
     'constraints',
+    'online',
     'scripts',
     'src'
 )
@@ -43,7 +45,8 @@ function Get-Sha256Hex {
 function New-PayloadStage {
     param([Parameter(Mandatory = $true)][string]$Channel)
 
-    $stage = Join-Path $outputRoot ("stage-{0}-{1}" -f $Channel.ToLowerInvariant(), [Guid]::NewGuid().ToString('N'))
+    # Keep space for pip's build-isolation paths on Windows.
+    $stage = Join-Path $outputRoot ("{0}-{1}" -f $Channel.Substring(0, 1), [Guid]::NewGuid().ToString('N').Substring(0, 12))
     New-Item -ItemType Directory -Path $stage | Out-Null
     foreach ($relative in $payloadItems) {
         $source = Join-Path $repoRoot $relative
@@ -54,7 +57,10 @@ function New-PayloadStage {
     }
     Get-ChildItem -LiteralPath $repoRoot -File -Filter '*.cmd' | Copy-Item -Destination $stage
     Get-ChildItem -LiteralPath $stage -Directory -Recurse -Filter '__pycache__' | Sort-Object FullName -Descending | Remove-Item -Recurse -Force
-    Get-ChildItem -LiteralPath $stage -File -Recurse -Include '*.pyc', '*.pyo' | Remove-Item -Force
+    # Windows PowerShell 5.1 can ignore -Include when paired with -LiteralPath.
+    Get-ChildItem -LiteralPath $stage -File -Recurse |
+        Where-Object { $_.Extension -in @('.pyc', '.pyo') } |
+        Remove-Item -Force
     $revision = (& git -C $repoRoot rev-parse --verify HEAD 2>$null | Select-Object -First 1)
     if ([string]::IsNullOrWhiteSpace($revision)) {
         $revision = [string]$env:GITHUB_SHA
@@ -62,12 +68,14 @@ function New-PayloadStage {
     if ([string]::IsNullOrWhiteSpace($revision)) {
         $revision = 'unknown'
     }
+    $sourceDirty = @(& git -C $repoRoot status --porcelain --untracked-files=normal).Count -gt 0
     $metadata = [ordered]@{
         version = $Version
         channel = $Channel.ToLowerInvariant()
-        product_name = 'A-Share Quant Workbench'
+        product_name = $sourceMetadata.product_name
         distribution = 'windows-x64'
         git_commit = $revision.Trim()
+        source_dirty = $sourceDirty
         built_at = [DateTimeOffset]::UtcNow.ToString('o')
     }
     [IO.File]::WriteAllText(
@@ -88,7 +96,26 @@ function Compress-Payload {
     if (Test-Path -LiteralPath $archive) {
         Remove-Item -LiteralPath $archive -Force
     }
-    Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath $archive -CompressionLevel Optimal
+    # The portable installer creates .runtime locally; never ship that state.
+    $payload = @(Get-ChildItem -LiteralPath $Stage -Force | Where-Object {
+        $_.Name -notin @('.env', '.runtime')
+    })
+    Compress-Archive -LiteralPath $payload.FullName -DestinationPath $archive -CompressionLevel Optimal
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        $names = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+        $expectedLaunchers = @(Get-ChildItem -LiteralPath $repoRoot -File -Filter '*.cmd' | ForEach-Object Name)
+        foreach ($required in @('VERSION.json', '.env.example', 'README_RELEASE_ZH.md', 'pyproject.toml') + $expectedLaunchers) {
+            if ($names -cnotcontains $required) { throw "Missing release archive entry: $required" }
+        }
+        if ($names -match '^(\.env|\.runtime)(/|$)') { throw 'Private runtime content is present in the release archive.' }
+        if ($Name.EndsWith('-Portable.zip') -and $names -cnotcontains 'runtime/python.exe') {
+            throw 'Portable archive does not include its Python runtime.'
+        }
+    } finally {
+        $zip.Dispose()
+    }
     return $archive
 }
 
@@ -96,7 +123,7 @@ $artifacts = @()
 if ($Flavor -in @('Online', 'Both')) {
     $onlineStage = New-PayloadStage -Channel 'Online'
     try {
-        $artifacts += Compress-Payload -Stage $onlineStage -Name "A-Share-Quant-Workbench-v$Version-Windows-x64-Online.zip"
+        $artifacts += Compress-Payload -Stage $onlineStage -Name "Stock-Quant-Workbench-v$Version-Windows-x64-Online.zip"
     } finally {
         if (([IO.Path]::GetFullPath($onlineStage)).StartsWith($outputRoot, [StringComparison]::OrdinalIgnoreCase)) {
             Remove-Item -LiteralPath $onlineStage -Recurse -Force
@@ -113,8 +140,8 @@ if ($Flavor -in @('Portable', 'Both')) {
             SkipShortcut = $true
             SkipLaunch = $true
         }
-        if (-not [string]::IsNullOrWhiteSpace($PythonInstallerPath)) {
-            $installParameters.PythonInstallerPath = $PythonInstallerPath
+        if (-not [string]::IsNullOrWhiteSpace($PythonPackagePath)) {
+            $installParameters.PythonPackagePath = $PythonPackagePath
         }
         & (Join-Path $portableStage 'scripts\install_release.ps1') @installParameters
         if ($LASTEXITCODE -ne 0) {
@@ -129,7 +156,7 @@ if ($Flavor -in @('Portable', 'Both')) {
         if ($LASTEXITCODE -ne 0) {
             throw 'Portable import smoke test failed.'
         }
-        $artifacts += Compress-Payload -Stage $portableStage -Name "A-Share-Quant-Workbench-v$Version-Windows-x64-Portable.zip"
+        $artifacts += Compress-Payload -Stage $portableStage -Name "Stock-Quant-Workbench-v$Version-Windows-x64-Portable.zip"
     } finally {
         Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
         if (([IO.Path]::GetFullPath($portableStage)).StartsWith($outputRoot, [StringComparison]::OrdinalIgnoreCase)) {

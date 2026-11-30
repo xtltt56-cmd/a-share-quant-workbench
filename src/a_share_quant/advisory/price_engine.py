@@ -44,14 +44,8 @@ class PriceGuidanceEngine:
         ma20 = features.to_actual(features.ma20)
         ma60 = features.to_actual(features.ma60)
         support = features.to_actual(features.support20)
-        anchor = min(close, ma20 + Decimal("0.50") * atr)
-        lower = anchor - Decimal("0.50") * atr
-        upper = anchor + Decimal("0.25") * atr
-        maximum = min(upper, close * Decimal("1.01"))
-        invalidation = max(
-            support - Decimal("0.25") * atr,
-            ma60 - Decimal("0.50") * atr,
-            close - Decimal("2.00") * atr,
+        lower, upper, maximum, invalidation = candidate_price_bounds(
+            close, atr, ma20, ma60, support,
         )
         protection = (
             max(Decimal(str(previous_protection)), invalidation)
@@ -144,6 +138,21 @@ class PriceGuidanceEngine:
         cash_cap = cash_d / price_d
         raw = min(risk_cap, position_cap, industry_cap, cash_cap)
         return max(0, int(raw // 100) * 100)
+
+
+def candidate_price_bounds(
+    close: Decimal, atr: Decimal, ma20: Decimal, ma60: Decimal, support: Decimal,
+) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+    anchor = min(close, ma20 + Decimal("0.50") * atr)
+    lower = anchor - Decimal("0.50") * atr
+    upper = anchor + Decimal("0.25") * atr
+    maximum = min(upper, close * Decimal("1.01"))
+    invalidation = max(
+        support - Decimal("0.25") * atr,
+        ma60 - Decimal("0.50") * atr,
+        close - Decimal("2.00") * atr,
+    )
+    return lower, upper, maximum, invalidation
 
 
 def _round_up(value: Decimal, tick: Decimal) -> Decimal:

@@ -22,6 +22,7 @@ from a_share_quant.features.rule_factors import RuleFactorEngine
 from a_share_quant.features.universe import HistoricalUniverse
 from a_share_quant.market.trading_calendar import AShareTradingCalendar
 from a_share_quant.signals.realtime import OfficialModelSignal
+from a_share_quant.storage.market_store import published_parquet_files
 
 DEFAULT_STRATEGY_VERSION = "initial-free-data-v1"
 DEFAULT_MODEL_VERSION = "rule-ranking-v1"
@@ -216,12 +217,12 @@ def generate_from_data_root(
     """Load only canonical local Parquet bars and generate the ranking."""
 
     root = Path(data_root).resolve()
-    paths = sorted((root / "lake" / "daily_bars").glob("*.parquet"))
+    paths = published_parquet_files(root / "lake" / "daily_bars")
     if not paths:
         raise FileNotFoundError(f"no daily bars under {root / 'lake' / 'daily_bars'}")
     frames = [pd.read_parquet(path) for path in paths]
     frame = pd.concat(frames, ignore_index=True)
-    instrument_paths = sorted((root / "lake" / "instruments").glob("*.parquet"))
+    instrument_paths = published_parquet_files(root / "lake" / "instruments")
     instruments = None
     if instrument_paths:
         bar_dates = pd.to_datetime(frame["date"], errors="raise")
@@ -306,7 +307,7 @@ def _business_day_distance(available: date, expected: date) -> int:
 
 def load_name_map(data_root: str | Path) -> dict[str, str]:
     root = Path(data_root).resolve()
-    paths = sorted((root / "lake" / "instruments").glob("*.parquet"))
+    paths = published_parquet_files(root / "lake" / "instruments")
     if not paths:
         return {}
     frame = pd.read_parquet(paths[-1])
