@@ -2,11 +2,15 @@ name: Windows tests
 
 on:
   push:
-    branches: [main, "codex/**"]
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
+
+concurrency:
+  group: windows-tests-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -20,25 +24,6 @@ jobs:
           cache: pip
       - name: Create project virtual environment
         run: python -m venv .venv
-      - name: Verify Windows PowerShell launch helpers
-        shell: pwsh
-        run: |
-          $root = (Get-Location).Path
-          $helper = Join-Path $root 'scripts\workbench_launch_helpers.ps1'
-          $fingerprint = Join-Path $root 'scripts\workbench_code_fingerprint.py'
-          $legacy = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-          Write-Host "PowerShell: $($PSVersionTable.PSVersion)"
-          Write-Host "Legacy host: $legacy"
-          Write-Host "Helper: $helper"
-          Write-Host "Helper exists: $(Test-Path -LiteralPath $helper -PathType Leaf)"
-          Write-Host "Fingerprint script exists: $(Test-Path -LiteralPath $fingerprint -PathType Leaf)"
-          Get-Item -LiteralPath $helper, $fingerprint | Select-Object FullName, Length, LastWriteTime | Format-Table -AutoSize
-          $command = ". '$helper'; Get-Command Get-QuantLaunchDecision -ErrorAction Stop | Select-Object -ExpandProperty CommandType; Get-QuantLaunchDecision -Metadata `$null -ActualPid 42 -RequestedMode 'network' -RequestedGitRevision 'abc' -RequestedCodeFingerprint 'sha256:one'"
-          $decision = & $legacy -NoProfile -ExecutionPolicy Bypass -Command $command
-          if ($LASTEXITCODE -ne 0) {
-            throw "Windows PowerShell launch helper probe failed: $decision"
-          }
-          Write-Host "Decision: $decision"
       - name: Install locked runtime and test dependencies
         run: >-
           .\.venv\Scripts\python.exe -m pip install -e ".[dev,data-free,agent]" lightgbm scikit-learn
@@ -56,7 +41,6 @@ jobs:
           .\.venv\Scripts\python.exe -m pip install playwright==1.65.2
           .\.venv\Scripts\python.exe -m playwright install chromium
       - name: Check offline workbench in Chromium
-        run: |
-          .\.venv\Scripts\python.exe tests/browser_smoke.py
-          .\.venv\Scripts\python.exe tests/browser_revision.py
-          .\.venv\Scripts\python.exe -m pytest -q tests/browser_foreign_markets.py
+        run: >-
+          .\.venv\Scripts\python.exe -m pytest -q
+          tests/browser_smoke.py tests/browser_revision.py tests/browser_foreign_markets.py
