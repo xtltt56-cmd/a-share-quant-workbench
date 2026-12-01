@@ -318,6 +318,8 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
             "/api/foreign/refresh", "/api/foreign/favorite",
             "/api/foreign/ledger-preview", "/api/foreign/ledger-record",
             "/api/foreign/ledger-import-preview", "/api/foreign/ledger-import-confirm",
+            "/api/foreign/ledger-correction-preview",
+            "/api/foreign/ledger-correction-confirm",
             "/api/foreign/catalog-refresh", "/api/foreign/history-refresh",
             "/api/foreign/disclosures-refresh", "/api/foreign/validation-replay",
             "/api/foreign/settlement-preview", "/api/foreign/settlement-confirm",
@@ -448,6 +450,8 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
             )
         ):
             self.close_connection = True
+            if self.command == "POST":
+                self._discard_request_body(maximum_bytes=8192)
             self._write_json({"notice_zh": "请求须来自本地工作台"}, status=HTTPStatus.FORBIDDEN)
             return
         query = parse_qs(urlparse(self.path).query)
@@ -514,6 +518,10 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                     result = service.import_ledger(market, body, commit=path.endswith("-confirm"))
                 elif path in {"/api/foreign/ledger-preview", "/api/foreign/ledger-record"}:
                     result = service.record(market, body, commit=path.endswith("-record"))
+                elif path in {
+                    "/api/foreign/ledger-correction-preview", "/api/foreign/ledger-correction-confirm"
+                }:
+                    result = service.revise_trade(market, body, commit=path.endswith("-confirm"))
                 elif path in {"/api/foreign/settlement-preview", "/api/foreign/settlement-confirm"}:
                     result = service.revise_settlement(market, body, commit=path.endswith("-confirm"))
                 elif (

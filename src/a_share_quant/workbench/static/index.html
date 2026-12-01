@@ -185,6 +185,30 @@
   </section>
 </dialog>
 
+<dialog id="foreign-correction-dialog" aria-labelledby="foreign-correction-title">
+  <div class="drawer-heading">
+    <h2 id="foreign-correction-title">更正本机账本记录</h2>
+    <button id="foreign-correction-close" class="icon-button" type="button" aria-label="关闭更正">
+      <span data-icon="close"></span>
+    </button>
+  </div>
+  <p id="foreign-correction-record" class="muted"></p>
+  <form id="foreign-correction-form">
+    <div class="form-grid">
+      <label data-kind="deposit">入金金额<input name="amount" inputmode="decimal"></label>
+      <label data-kind="trade">股数<input name="quantity" inputmode="numeric"></label>
+      <label data-kind="trade">成交单价<input name="price" inputmode="decimal"></label>
+      <label data-kind="trade">实付费用<input name="fee" inputmode="decimal"></label>
+      <label>更正原因<input name="reason" maxlength="120" required></label>
+    </div>
+    <div class="toolbar">
+      <button type="submit">预览更正</button>
+      <button id="foreign-correction-confirm" type="button" class="primary" hidden>确认更正</button>
+    </div>
+  </form>
+  <div id="foreign-correction-status" role="status"></div>
+</dialog>
+
 <dialog id="stock-dialog" aria-labelledby="stock-title">
   <div class="drawer-heading"><h2 id="stock-title"></h2><button id="close-stock" class="icon-button" aria-label="关闭股票详情"><span data-icon="close"></span></button></div>
   <div class="agent-detail-entry"><span>想核查规则以外的信息？</span><button id="stock-agent-entry" class="primary">加入 AI 分析 →</button></div>

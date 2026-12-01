@@ -714,11 +714,20 @@ class ForeignMarkets:
         today = now.astimezone(ZoneInfo(TIMEZONES[market])).date().isoformat()
         events = ledger.get("events", [])
         amendments = {entry["event_id"]: entry for entry in ledger.get("settlements", [])}
+        corrections = {entry["event_id"]: entry for entry in ledger.get("corrections", [])}
+        effective = [
+            {**event, **corrections[event["id"]]["replacement"],
+             "correction": {
+                 "reason": corrections[event["id"]]["reason"],
+                 "recorded_at": corrections[event["id"]]["recorded_at"],
+             }}
+            if event["id"] in corrections else event for event in events
+        ]
         records = [
             dict(self._settlement_record(market, event, amendments),
                  listing_id=event.get("listing_id", legacy_listing_id(market, event["symbol"])),
                  )
-            if "symbol" in event else event for event in events
+            if "symbol" in event else event for event in effective
         ]
         result = account_snapshot(
             records, today, intraday=True,
@@ -860,6 +869,60 @@ class ForeignMarkets:
             "listing_id", legacy_listing_id(market, incoming["symbol"]),
         ) != incoming["listing_id"]:
             raise ValueError("该记录编号关联的上市证券已变化")
+
+    def revise_trade(self, market: str, data: dict, *, commit: bool) -> dict:
+        keys = {"event_id", "reason", "values"}
+        if not isinstance(data, dict) or set(data) != keys | ({"token"} if commit else set()):
+            raise ValueError("账本更正请求格式无效")
+        reason = data["reason"]
+        token = data.get("token", "")
+        if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 120:
+            raise ValueError("请填写 1 到 120 字的更正原因")
+        if commit and (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token)):
+            raise ValueError("请在预览后确认更正")
+        now = datetime.now(timezone.utc)
+        with self.locks[market]:
+            ledger = self._load(market, "ledger", _LEDGER_BYTES)
+            events = ledger.get("events", [])
+            target = next(((i, row) for i, row in enumerate(events)
+                           if row["id"] == data["event_id"]), None)
+            if target is None:
+                raise ValueError("未找到待更正的交易记录")
+            index, event = target
+            action = event["action"]
+            expected_fields = {"amount"} if action == "deposit" else {"quantity", "price", "fee"}
+            values = data["values"]
+            if not isinstance(values, dict) or set(values) != expected_fields:
+                raise ValueError("只可更正该记录类型的金额、数量或费用")
+            symbol = event.get("symbol", "")
+            request = {
+                "id": event["id"], "action": action, "date": event["date"], "symbol": symbol,
+                "quantity": "", "price": "", "fee": "", "amount": "", **values,
+            }
+            revised = prepare_event(market, request, {symbol: {}}, now)
+            if action != "deposit":
+                expected_fields.add("notional")
+            replacement = {key: revised[key] for key in expected_fields}
+            edits = ledger.get("corrections", [])
+            previous = next((row["replacement"] for row in reversed(edits)
+                             if row["event_id"] == event["id"]), event)
+            if all(previous.get(key) == value for key, value in replacement.items()):
+                raise ValueError("更正值与当前记录一致")
+            audit = {
+                "event_id": event["id"], "reason": reason.strip(), "replacement": replacement,
+            }
+            anchor = canonical_bytes([market, ledger, audit])
+            expected = hmac.new(self.settlement_token_key, anchor, hashlib.sha256).hexdigest()
+            if commit and not hmac.compare_digest(expected, token):
+                raise ValueError("账本已变化，更正预览已失效")
+            candidate = {**ledger, "corrections": [
+                *edits, {**audit, "recorded_at": now.isoformat()},
+            ]}
+            result = self._account_view(market, candidate, now, existing_count=index)
+            if commit:
+                self._save(market, "ledger", candidate, _LEDGER_BYTES)
+                return result
+            return {"token": expected, "account": result}
 
     def import_ledger(self, market: str, data: dict, *, commit: bool) -> dict:
         expected_fields = {"csv", "token"} if commit else {"csv"}

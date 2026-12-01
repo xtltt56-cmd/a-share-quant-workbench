@@ -396,7 +396,9 @@
       esc(x.symbol || "—"), esc(x.quantity ?? "—"), esc(cash(x.notional || x.amount)),
       esc(x.fee ? cash(x.fee) : "—"),
       esc(x.settles_on || (x.action === "sell" ? "待核对" : "—")),
-      x.action === "sell" ? settlementButton(x.id, x.symbol, x.date) : "—",
+      (x.action === "sell" ? settlementButton(x.id, x.symbol, x.date) + " " : "")
+        + '<button type="button" data-correction-id="' + esc(x.id) + '">更正记录</button>'
+        + (x.correction ? '<small class="muted"> ' + esc(x.correction.reason) + '</small>' : ""),
     ]);
     const reviews = (account.settlement_review || []).map(x => [
       esc(x.date), esc(x.symbol), esc(x.original || "未知"), esc(x.estimate || "待核对"),
@@ -495,6 +497,65 @@
     settlementMessage.textContent = button.dataset.label;
     settlementDialog.showModal();
   });
+
+  const correction = $("foreign-correction-dialog");
+  const correctionForm = $("foreign-correction-form");
+  const correctionConfirm = $("foreign-correction-confirm");
+  const correctionStatus = "foreign-correction-status";
+  let correctionEntry, correctionProposal;
+  const correctionFields = () => correctionEntry.action === "deposit"
+    ? ["amount"] : ["quantity", "price", "fee"];
+  const invalidateCorrection = () => {
+    correctionProposal = null;
+    correctionConfirm.hidden = true;
+  };
+  $("foreign-correction-close").onclick = () => correction.close();
+  correctionForm.oninput = invalidateCorrection;
+  document.addEventListener("click", event => {
+    const button = event.target.closest("[data-correction-id]");
+    if (!button) return;
+    correctionEntry = account?.history.find(row => row.id === button.dataset.correctionId);
+    if (!correctionEntry) return;
+    correctionForm.reset();
+    invalidateCorrection();
+    for (const label of correctionForm.querySelectorAll("[data-kind]")) {
+      label.hidden = label.dataset.kind !== (correctionEntry.action === "deposit" ? "deposit" : "trade");
+    }
+    for (const name of correctionFields()) {
+      correctionForm.elements[name].value = correctionEntry[name];
+    }
+    $("foreign-correction-record").textContent = [correctionEntry.date, correctionEntry.symbol,
+      data.currency].filter(Boolean).join(" · ");
+    $(correctionStatus).textContent = "";
+    correction.showModal();
+  });
+  correctionForm.onsubmit = event => {
+    event.preventDefault();
+    invalidateCorrection();
+    action(event.submitter, async () => {
+      const body = {
+        event_id:correctionEntry.id, reason:correctionForm.elements.reason.value,
+        values:Object.fromEntries(correctionFields().map(name => [
+          name, correctionForm.elements[name].value,
+        ])),
+      };
+      const result = await api(endpoint("ledger-correction-preview"), body, "foreign-markets");
+      const current = correctionEntry?.id === body.event_id
+        && correctionForm.elements.reason.value === body.reason
+        && correctionFields().every(name => correctionForm.elements[name].value === body.values[name]);
+      if (!correction.open || !current) return;
+      correctionProposal = {...body, token:result.token};
+      $(correctionStatus).textContent = "更正后可用资金 " + cash(result.account.cash)
+        + " · 待交收 " + cash(result.account.pending);
+      correctionConfirm.hidden = false;
+    }, correctionStatus);
+  };
+  correctionConfirm.onclick = () => action(correctionConfirm, async () => {
+    if (!correctionProposal) return;
+    account = await api(endpoint("ledger-correction-confirm"), correctionProposal, "foreign-markets");
+    correction.close();
+    renderHoldings();
+  }, correctionStatus);
 
   function cash(value) {
     return number(value, 2) + " " + data.currency;

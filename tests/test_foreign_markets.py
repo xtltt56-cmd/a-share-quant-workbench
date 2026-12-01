@@ -88,6 +88,21 @@ def test_market_endpoints_and_favorites_are_scoped(tmp_path, monkeypatch):
         payload = {"csv": csv, "token": preview["token"]}
         assert call("/ledger-import-confirm?market=US", payload, headers=write)["added"] == 2
         assert call("/ledger-import-confirm?market=US", payload, headers=write)["duplicates"] == 2
+        fill = call("/account?market=US")["history"][0]
+        correction = {
+            "event_id": fill["id"], "reason": "按券商结单核对实际费用",
+            "values": {"quantity": "2", "price": "100", "fee": "3"},
+        }
+        correction_preview = call("/ledger-correction-preview?market=US", correction, headers=write)
+        assert correction_preview["account"]["cash"] == "797.00"
+        assert call("/account?market=US")["cash"] == "798.00"
+        correction["token"] = correction_preview["token"]
+        corrected = call("/ledger-correction-confirm?market=US", correction, headers=write)
+        assert corrected["history"][0]["fee"] == "3.00"
+        assert corrected["history"][0]["correction"]["reason"] == correction["reason"]
+        underlying = service._load("US", "ledger", 1024 * 1024)
+        assert underlying["events"][-1]["fee"] == "2.00"
+        assert len(underlying["corrections"]) == 1
         assert call("/account?market=HK")["cash"] == "0.00"
     finally:
         server.shutdown()
