@@ -18,6 +18,20 @@ from scripts.workbench_code_fingerprint import code_fingerprint
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_code_fingerprint_ignores_checkout_line_endings(tmp_path):
+    source = tmp_path / "src" / "sample.py"
+    source.parent.mkdir()
+    source.write_bytes(b"FIRST = 1\nSECOND = 2\n")
+    expected = code_fingerprint(tmp_path)
+
+    source.write_bytes(b"FIRST = 1\r\nSECOND = 2\r\n")
+    assert code_fingerprint(tmp_path) == expected
+    source.write_bytes(b"FIRST = 1\r\nSECOND = 2\n")
+    assert code_fingerprint(tmp_path) == expected
+    source.write_bytes(b"FIRST = 1\r\nSECOND = 3\r\n")
+    assert code_fingerprint(tmp_path) != expected
+
+
 def test_release_metadata_matches_project_version() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     metadata = json.loads((ROOT / "VERSION.json").read_text(encoding="utf-8"))
