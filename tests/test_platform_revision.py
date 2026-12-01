@@ -89,6 +89,10 @@ def test_daily_retry_uses_only_complete_exact_provider_snapshot(tmp_path, monkey
     pd.DataFrame({"date": [date(2026, 11, 27)], "data_version": ["same"]}).to_parquet(
         daily / "600519.parquet",
     )
+    pd.DataFrame({
+        "date": pd.bdate_range(end=day, periods=252).date,
+        "data_version": ["baostock-unadjusted-v1"] * 252,
+    }).to_parquet(daily / "000300.parquet", index=False)
     (daily / "600519.parquet.abandoned.tmp.parquet").write_bytes(b"incomplete write")
     snapshot = instruments / f"as_of={day}.parquet"
     calls = []

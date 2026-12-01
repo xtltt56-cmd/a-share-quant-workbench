@@ -8,7 +8,7 @@ import pytest
 
 from a_share_quant.account.foreign_ledger import account_snapshot, prepare_event
 from a_share_quant.data.providers.foreign_daily import SINA_US_SOURCE
-from a_share_quant.market.foreign_sessions import market_session
+from a_share_quant.market.foreign_sessions import market_session, schedule
 from a_share_quant.workbench.app import create_server
 from a_share_quant.workbench.foreign_markets import UNIVERSES, ForeignMarkets, _ranking
 
@@ -25,6 +25,23 @@ def test_exchange_sessions(market, when, status, cutoff, following):
         market, datetime.fromisoformat(when), vendor_day_bar=market == "US"
     )
     assert (session, str(date), str(next_date)) == (status, cutoff, following)
+
+
+def test_official_2027_hk_holidays_and_us_early_close_schedule():
+    hk = schedule("HK", 2027)
+    for day in (
+        "2027-01-01", "2027-02-08", "2027-02-09", "2027-03-26",
+        "2027-03-29", "2027-04-05", "2027-05-13", "2027-06-09",
+        "2027-07-01", "2027-09-16", "2027-10-01", "2027-10-08",
+        "2027-12-27",
+    ):
+        assert day not in hk.index
+    for day in ("2027-02-05", "2027-12-24", "2027-12-31"):
+        assert hk.loc[day, "close"].tz_convert("Asia/Hong_Kong").hour == 12
+
+    us = schedule("US", 2027)
+    assert us.loc["2027-11-26", "close"].tz_convert("America/New_York").hour == 13
+    assert us.loc["2027-07-02", "close"].tz_convert("America/New_York").hour == 16
 
 
 def test_ranking_requires_consecutive_sessions_and_uses_adjusted_prices():

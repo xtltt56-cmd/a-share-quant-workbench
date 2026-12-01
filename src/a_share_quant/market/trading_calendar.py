@@ -15,18 +15,27 @@ class CalendarUnavailableError(ValueError):
 
 
 @lru_cache(maxsize=1)
-def _exchange_calendar() -> tuple[str, str, tuple[int, ...], tuple[str, ...], frozenset[date]]:
+def _exchange_calendar() -> tuple[
+    str,
+    str,
+    tuple[int, ...],
+    tuple[str, ...],
+    dict[str, str],
+    frozenset[date],
+]:
     try:
         raw = files(__package__).joinpath("exchange_calendar.json").read_bytes()
         payload = json.loads(raw)
         years = payload["years"]
         sources: list[str] = []
+        verified_on: dict[str, str] = {}
         closures: set[date] = set()
         version = payload["version"]
         if not isinstance(version, str) or not version or not years:
             raise ValueError("invalid exchange calendar metadata")
         for year, record in years.items():
             year_sources = record["source_urls"]
+            checked = date.fromisoformat(record["verified_on"])
             year_closures = [date.fromisoformat(value) for value in record["closed_dates"]]
             if (
                 str(int(year)) != year
@@ -34,17 +43,20 @@ def _exchange_calendar() -> tuple[str, str, tuple[int, ...], tuple[str, ...], fr
                 or not year_sources
                 or not all(isinstance(url, str) and url.startswith("https://")
                            for url in year_sources)
+                or checked.isoformat() != record["verified_on"]
                 or any(day.year != int(year) for day in year_closures)
                 or len(set(year_closures)) != len(year_closures)
             ):
                 raise ValueError("invalid exchange calendar year")
             sources.extend(year_sources)
+            verified_on[year] = checked.isoformat()
             closures.update(year_closures)
         return (
             version,
             hashlib.sha256(raw).hexdigest(),
             tuple(sorted(map(int, years))),
             tuple(dict.fromkeys(sources)),
+            verified_on,
             frozenset(closures),
         )
     except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
@@ -57,7 +69,8 @@ class AShareTradingCalendar:
     def __init__(self, *, closed_dates: set[date] | frozenset[date] | None = None) -> None:
         if closed_dates is None:
             (
-                self._version, self._digest, self._years, self._sources, self.closed_dates
+                self._version, self._digest, self._years, self._sources,
+                self._verified_on, self.closed_dates
             ) = _exchange_calendar()
         else:
             self.closed_dates = frozenset(closed_dates)
@@ -66,6 +79,7 @@ class AShareTradingCalendar:
             self._digest = hashlib.sha256(dates.encode("ascii")).hexdigest()
             self._years = None
             self._sources = ()
+            self._verified_on = {}
 
     def metadata(self) -> dict[str, object]:
         return {
@@ -73,6 +87,7 @@ class AShareTradingCalendar:
             "sha256": self._digest,
             "supported_years": list(self._years) if self._years is not None else None,
             "source_urls": list(self._sources),
+            "verified_on": dict(self._verified_on),
         }
 
     def coverage(self, as_of: date, *, limit: int = 20) -> dict[str, object]:

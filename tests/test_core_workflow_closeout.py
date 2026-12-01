@@ -334,8 +334,16 @@ def test_absent_symbol_warning_survives_new_universe(tmp_path):
 def test_maturity_calendar_skips_national_day_and_unknown_year_fails_closed():
     assert _future_weekday(DAY, 5) == date(2026, 10, 14)
     with pytest.raises(CalendarUnavailableError):
-        _future_weekday(date(2026, 12, 31), 5)
-    assert AShareTradingCalendar().metadata()["version"] == "ashare-exchange-2026-v1"
+        _future_weekday(date(2027, 12, 31), 5)
+    calendar = AShareTradingCalendar()
+    metadata = calendar.metadata()
+    assert metadata["version"] == "ashare-exchange-2026-2027-v1"
+    assert metadata["verified_on"]["2027"] == "2026-12-01"
+    assert calendar.is_session(date(2027, 2, 4))
+    assert not calendar.is_session(date(2027, 2, 8))
+    assert not calendar.is_session(date(2027, 2, 14))
+    assert calendar.is_session(date(2027, 2, 15))
+    assert not calendar.is_session(date(2027, 6, 9))
 
 
 def test_stale_holding_bars_do_not_generate_current_price_guidance(tmp_path):
@@ -361,15 +369,12 @@ def test_closed_system_never_launches_daily_fetch_child(tmp_path, monkeypatch):
 def test_daily_worker_returns_cached_results_in_a_real_child_without_network(tmp_path):
     daily = tmp_path / "data" / "lake" / "daily_bars"
     daily.mkdir(parents=True)
-    pd.DataFrame(
-        {
-            "date": pd.bdate_range(end=DAY, periods=252).date,
-            "data_version": ["baostock-unadjusted-v1"] * 252,
-        }
-    ).to_parquet(
-        daily / "000001.parquet",
-        index=False,
-    )
+    cached = pd.DataFrame({
+        "date": pd.bdate_range(end=DAY, periods=252).date,
+        "data_version": ["baostock-unadjusted-v1"] * 252,
+    })
+    for symbol in ("000001", "000300"):
+        cached.to_parquet(daily / f"{symbol}.parquet", index=False)
     result = run_bounded_daily_refresh(
         tmp_path, DAY, (), stop_event=threading.Event(), timeout_seconds=15
     )
