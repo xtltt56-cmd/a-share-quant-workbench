@@ -153,7 +153,7 @@ if ($Flavor -in @('Portable', 'Both')) {
             Remove-Item -LiteralPath $cache -Recurse -Force
         }
         $env:PYTHONPATH = Join-Path $portableStage 'src'
-        & (Join-Path $portableStage 'runtime\python.exe') -X utf8 -c 'import a_share_quant; from a_share_quant.workbench.app import create_server; print("portable smoke passed")'
+        & (Join-Path $portableStage 'runtime\python.exe') -X utf8 -c "import a_share_quant; from a_share_quant.workbench.app import create_server; print('portable smoke passed')"
         if ($LASTEXITCODE -ne 0) {
             throw 'Portable import smoke test failed.'
         }
