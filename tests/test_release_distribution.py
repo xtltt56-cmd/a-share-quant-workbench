@@ -100,6 +100,18 @@ def test_release_workflow_publishes_only_versioned_tags_after_tests() -> None:
     assert "--latest" in workflow
 
 
+def test_manual_release_reuses_successful_ci_for_the_exact_source_commit() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "windows-release.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "GITHUB_EVENT_NAME -in @('push', 'workflow_dispatch')" in workflow
+    assert 'head_sha=$env:GITHUB_SHA' in workflow
+    assert "event -in @('push', 'pull_request', 'workflow_dispatch')" in workflow
+    assert workflow.count("if: steps.source-ci.outputs.verified != 'true'") >= 3
+    assert "Install stable acceptance verifier dependencies" in workflow
+
+
 def test_online_release_can_be_built_without_copying_local_runtime(tmp_path: Path) -> None:
     output = tmp_path / "release"
     completed = subprocess.run(
