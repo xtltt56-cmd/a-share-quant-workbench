@@ -9,11 +9,13 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import pandas as pd
+
 from a_share_quant.data.normalization import normalize_symbol
 from a_share_quant.data.pipeline import IncrementalUpdater, UpdateSummary
 from a_share_quant.data.providers.baostock import BaoStockDataProvider
 from a_share_quant.market.trading_calendar import AShareTradingCalendar
-from a_share_quant.storage.market_store import MarketDataStore
+from a_share_quant.storage.market_store import MarketDataStore, published_parquet_files
 
 DEFAULT_INDEX_SYMBOLS = ("000300",)
 
@@ -38,6 +40,10 @@ class DailyRefreshSummary:
     symbol_results: tuple[DailySymbolResult, ...] = ()
 
 
+class DailyProviderUnavailable(RuntimeError):
+    """The daily source is unavailable or has not published the target session."""
+
+
 def refresh_daily_data_if_due(
     data_root: str | Path,
     *,
@@ -47,6 +53,7 @@ def refresh_daily_data_if_due(
     minimum_history_rows: int = 252,
     index_symbols: tuple[str, ...] = DEFAULT_INDEX_SYMBOLS,
     required_symbols: tuple[str, ...] = (),
+    probe_target: bool = False,
 ) -> DailyRefreshSummary:
     """Incrementally update BaoStock bars only when the lake is behind.
 
@@ -65,7 +72,7 @@ def refresh_daily_data_if_due(
         raise ValueError("automatic account backfill is limited to 50 symbols")
     target = end_date or _latest_complete_weekday()
     daily_dir = root / "lake" / "daily_bars"
-    paths = tuple(daily_dir.glob("*.parquet"))
+    paths = tuple(published_parquet_files(daily_dir))
     if required:
         paths = tuple(sorted(set(paths) | {
             daily_dir / f"{symbol}.parquet" for symbol in (*required, *index_symbols)
@@ -96,10 +103,32 @@ def refresh_daily_data_if_due(
     owned_provider = provider is None
     active_provider = provider or BaoStockDataProvider()
     try:
+        if probe_target:
+            benchmark = _daily_file_profile(daily_dir / "000300.parquet")
+            if benchmark is None or benchmark[0] < target:
+                index = active_provider.get_index_daily_bars("000300", target, target)
+                if index.empty or str(index["date"].max())[:10] != target.isoformat():
+                    raise DailyProviderUnavailable()
         store = MarketDataStore(root=root, database_path="quant.duckdb")
         if paths:
             existing_symbols = {path.stem for path in paths}
-            instruments = active_provider.list_instruments(as_of=target)
+            instruments = None
+            cached = store.instrument_dir / f"as_of={target.isoformat()}.parquet"
+            if probe_target and cached.is_file():
+                try:
+                    snapshot = pd.read_parquet(cached)
+                    days = pd.to_datetime(snapshot["as_of"], errors="coerce").dt.date
+                    expected = existing_symbols.difference(index_symbols)
+                    if (
+                        not snapshot.empty and days.eq(target).all()
+                        and snapshot["source"].eq(active_provider.name).all()
+                        and expected.issubset(snapshot["symbol"].astype(str))
+                    ):
+                        instruments = snapshot
+                except (OSError, ValueError, KeyError, AttributeError):
+                    pass  # An unusable snapshot must be replaced by the provider.
+            if instruments is None:
+                instruments = active_provider.list_instruments(as_of=target)
             if "symbol" in instruments.columns:
                 instruments = instruments.loc[
                     instruments["symbol"].astype(str).str.replace(r"\D", "", regex=True).isin(
@@ -166,7 +195,8 @@ def refresh_daily_data_if_due(
             symbols_failed=summary.symbols_failed,
             errors=tuple(summary.errors),
             symbol_results=_symbol_results(
-                tuple(daily_dir.glob("*.parquet")), target, minimum_history_rows, summary.errors,
+                tuple(published_parquet_files(daily_dir)), target, minimum_history_rows,
+                summary.errors,
             ),
         )
     finally:
@@ -193,8 +223,6 @@ def _symbol_results(
 
 def _daily_file_profile(path: Path) -> tuple[date, int, str] | None:
     try:
-        import pandas as pd
-
         frame = pd.read_parquet(path, columns=["date", "data_version"])
         if frame.empty:
             return None

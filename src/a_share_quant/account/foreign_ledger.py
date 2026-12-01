@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
 from zoneinfo import ZoneInfo
 
@@ -11,6 +11,7 @@ import pandas as pd
 
 from a_share_quant.account.contracts import money, price
 from a_share_quant.market.foreign_sessions import TIMEZONES, schedule
+from a_share_quant.market.foreign_settlement import equity_settlement_date
 
 _ZERO = Decimal("0.00")
 _CENT = Decimal("0.01")
@@ -55,30 +56,29 @@ def prepare_event(market: str, data: dict, pool: dict, now: datetime) -> dict:
     label = pd.Timestamp(day)
     if label not in sessions.index:
         raise ValueError("成交日并非该市场交易日")
-    next_sessions = sessions.index[sessions.index > label]
-    offset = 0 if market == "US" and day >= date(2024, 5, 28) else 1
-    if market == "US" and day < date(2017, 9, 5):
-        offset = 2
-    settle = next_sessions[offset].date().isoformat()
+    settle = equity_settlement_date(market, day)
     return {
         **event, "symbol": data["symbol"], "quantity": quantity, "price": str(execution),
         "fee": str(fee), "notional": str(notional), "settles_on": settle,
+        "settlement_status": "ESTIMATED" if settle else "NEEDS_REVIEW",
     }
 
 
-def account_snapshot(events: list[dict], today: str) -> dict:
+def account_snapshot(
+    events: list[dict], today: str, *, intraday: bool = False, existing_count: int = 0,
+) -> dict:
     cash, realized = _ZERO, _ZERO
-    unsettled: list[tuple[str, Decimal]] = []
+    unsettled: list[tuple[str | None, str | None, Decimal]] = []
     positions: dict[str, tuple[int, Decimal]] = {}
     symbols: dict[str, str] = {}
     previous = ""
-    for event in events:
+    for index, event in enumerate(events):
         day = event["date"]
         if day < previous:
             raise ValueError("账本交易日须按先后顺序登记")
         previous = day
-        cash += sum(amount for settled, amount in unsettled if settled <= day)
-        unsettled = [(settled, amount) for settled, amount in unsettled if settled > day]
+        cash += sum(amount for _, release, amount in unsettled if release and release <= day)
+        unsettled = [item for item in unsettled if not item[1] or item[1] > day]
         if event["action"] == "deposit":
             cash += Decimal(event["amount"])
             continue
@@ -89,7 +89,7 @@ def account_snapshot(events: list[dict], today: str) -> dict:
         notional, fee = Decimal(event["notional"]), Decimal(event["fee"])
         if event["action"] == "buy":
             total = notional + fee
-            if total > cash:
+            if total > cash and index >= existing_count:
                 raise ValueError("买入金额和费用超过当日已结算可用资金")
             cash -= total
             positions[listing_id] = (shares + quantity, cost + total)
@@ -100,9 +100,17 @@ def account_snapshot(events: list[dict], today: str) -> dict:
             proceeds = notional - fee
             realized += proceeds - released
             positions[listing_id] = (shares - quantity, cost - released)
-            unsettled.append((event["settles_on"], proceeds))
-    cash += sum(amount for settled, amount in unsettled if settled <= today)
-    pending = sum((amount for settled, amount in unsettled if settled > today), _ZERO)
+            settlement = release = event["settles_on"]
+            if release and event.get("settlement_status") == "ESTIMATED":
+                release = (date.fromisoformat(release) + timedelta(days=1)).isoformat()
+            unsettled.append((settlement, release, proceeds))
+    pending = _ZERO
+    for settlement, release, amount in unsettled:
+        due = release if intraday else settlement
+        if due and due <= today:
+            cash += amount
+        else:
+            pending += amount
     return {
         "cash": str(cash), "pending": str(pending), "realized": str(realized),
         "positions": [

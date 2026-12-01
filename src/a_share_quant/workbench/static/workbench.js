@@ -29,6 +29,8 @@ const zh = v => labels[v] || (v ? String(v).replace("AKShare / Sina","AKShare / 
 Object.assign(labels,{PUBLIC_RISK_EXPIRED:"公告检查超过有效期",PUBLIC_RISK_FUTURE_TIMESTAMP:"公告检查时间异常",PUBLIC_RISK_REFRESH_FAILED:"公告刷新失败，旧检查不能作为通过依据",CALENDAR_UNAVAILABLE:"缺少对应年份的正式交易日历",RUNNING:"正在刷新",SUCCESS:"已完成",RETRY_EXHAUSTED:"已达到重试上限",NOT_RUN:"尚未执行",NEEDS_ATTENTION:"需要核查",OPTIONAL:"可选连接",NOT_ENABLED:"未启用",NO_VALIDATED_REALTIME_QUOTE:"暂无通过核验的实时行情",NOT_IN_CURRENT_CANDIDATES:"不在当前日选范围",OK:"正常",PERMISSION_DENIED:"文件权限不足"});
 Object.assign(labels,{DAILY_INPUT_STALE:"日线输入未达到应完成交易日",DAILY_INPUT_FUTURE:"日线输入晚于当前已完成交易日",DAILY_UPDATE_FAILED:"日线更新未成功完成",PRICE_PLAN_NOT_APPLICABLE:"价格计划不在当前适用日",baostock:"BaoStock 日线数据"});
 Object.assign(labels,{PENDING:"等待后台补齐",RECOVERED:"已恢复完整批次",STALE_DAILY_INPUT:"该股票日线尚未补齐至目标交易日",PUBLIC_RISK_CLEARANCE_REQUIRED:"既往风险需以解除证据人工核验",CHECKPOINT_REJECTED:"任务检查点校验失败",CHECKPOINT_WRITE_FAILED:"任务检查点无法保存",FUTURE_DATA:"输入日期异常",MISSING:"缺少数据"});
+Object.assign(labels,{CHECKED:"标题及类别已核验",FOREIGN_LISTING_INACTIVE:"证券已移出当前名录",
+  FOREIGN_ANNOUNCEMENT_UNVERIFIED:"公告尚未完整核验",FOREIGN_ANNOUNCEMENT_REVIEW:"公告需要人工复核"});
 const riskZh = v => v==="UNKNOWN"?"检查未完成":zh(v);
 const time = value => {if(!value)return "暂无";const d=new Date(value);return isNaN(d) ? esc(value) : d.toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});};
 const badge = (text,state="") => '<span class="badge '+(["GOOD","FRESH","READY","CONDITIONS_MET","IN_ENTRY_RANGE","CLEAR"].includes(state)?"good":["FAILED","BLOCKED","RISK","RISK_ALERT","INVALIDATED"].includes(state)?"danger":["STALE","STALE_DATA","NO_RELIABLE_GUIDANCE","WAIT","WAIT_FOR_PRICE","PRICE_TOO_HIGH","REVIEW","UNKNOWN","PARTIAL","NOT_CHECKED","UPDATE_FAILED"].includes(state)?"warning":"")+'">'+esc(zh(text))+'</span>';
@@ -65,8 +67,10 @@ function route(){
   if (page === "agent-settings") page = "system";
   if (!pageInfo[page]) page = location.pathname === "/advisory" ? "holdings" : "overview";
   const overseas = selectedMarket !== "CN";
+  document.body.classList.toggle("overseas-market", overseas);
+  const overseasSettings = overseas && location.hash === "#agent-settings";
   document.querySelectorAll("[data-view]").forEach(el => {
-    el.hidden = overseas || el.dataset.view !== page;
+    el.hidden = el.dataset.view !== page || (overseas && page !== "agent" && !overseasSettings);
   });
   document.querySelectorAll("[data-page]").forEach(el => {
     el.classList.toggle("active", el.dataset.page === page);
@@ -77,10 +81,11 @@ function route(){
   $("page-subtitle").textContent = overseas ? "" : pageInfo[page][1];
   const marketName = {CN:"A股", US:"美股", HK:"港股"}[selectedMarket];
   document.title = pageInfo[page][0] + " · " + marketName + " · " + productName;
-  $("foreign-view").hidden = !overseas;
-  document.querySelector(".agent-mode-banner").hidden = overseas;
+  $("foreign-view").hidden = !overseas || page === "agent" || overseasSettings;
+  document.querySelector(".agent-mode-banner").hidden = overseas && page !== "agent";
   if (overseas) window.renderForeignMarket?.(page);
-  if (!overseas && ["#entry", "#import-section", "#agent-settings"].includes(location.hash)) {
+  if ((!overseas && ["#entry", "#import-section", "#agent-settings"].includes(location.hash))
+      || overseasSettings) {
     $(location.hash.slice(1)).scrollIntoView({behavior:"smooth"});
   } else window.scrollTo({top:0, behavior:"instant"});
 }

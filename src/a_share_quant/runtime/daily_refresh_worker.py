@@ -13,12 +13,20 @@ from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
+from a_share_quant.contracts.data import ProviderConfigurationError, ProviderRequestError
 from a_share_quant.runtime.daily_refresh import (
+    DailyProviderUnavailable,
     DailyRefreshSummary,
     DailySymbolResult,
     refresh_daily_data_if_due,
 )
 from a_share_quant.storage.atomic_json import read_checked_json, write_checked_json
+
+_PROVIDER_ERRORS = {
+    ProviderRequestError.__name__: "BaoStock 连接或查询失败，等待下次自动重试。",
+    ProviderConfigurationError.__name__: "BaoStock 未正确配置，请核对工作台安装。",
+    "DailyProviderUnavailable": "BaoStock 沪深 300 日线尚未到达目标交易日。",
+}
 
 
 def run_bounded_daily_refresh(
@@ -84,6 +92,8 @@ def run_bounded_daily_refresh(
             if body.get("error_code"):
                 if body["error_code"] == "PermissionError":
                     raise PermissionError("daily data destination denied")
+                if notice := _PROVIDER_ERRORS.get(body["error_code"]):
+                    raise DailyProviderUnavailable(notice)
                 raise RuntimeError("DAILY_REFRESH_PROVIDER_FAILED")
             summary = body["summary"]
             rows = tuple(
@@ -124,6 +134,7 @@ def main() -> int:
             root / "data",
             end_date=args.end_date,
             required_symbols=tuple(args.symbols),
+            probe_target=True,
         )
         values = asdict(summary)
         for row in values["symbol_results"]:

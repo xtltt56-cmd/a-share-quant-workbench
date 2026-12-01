@@ -58,6 +58,7 @@ small,.muted{color:var(--muted)}
 .nav-collapsed .brand{align-items:center;flex-direction:column;padding-right:0;padding-left:0}
 .nav-collapsed #market-switch{width:54px;padding-left:2px;font-size:10px}
 #foreign-stock-chart{height:330px}
+.overseas-market [data-view="system"] > :not(#agent-settings){display:none}
 #foreign-view .panel+.panel{margin-top:16px}
 @media(max-width:760px){
   .sidebar .brand,.nav-collapsed .sidebar .brand{display:flex;flex-direction:row;padding:0 5px 6px}

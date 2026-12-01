@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -52,6 +53,7 @@ def build_price_features(
     *,
     cutoff: date | datetime | str,
     minimum_history_days: int = 252,
+    symbol_normalizer: Callable[[str], str] = normalize_symbol,
 ) -> PriceFeatures:
     """Build one cutoff-only feature snapshot, rejecting unsafe market data."""
 
@@ -62,7 +64,7 @@ def build_price_features(
         raise ValueError(f"price bars are missing required fields: {', '.join(sorted(missing))}")
     cutoff_date = _as_date(cutoff)
     frame = bars.copy()
-    frame["symbol"] = frame["symbol"].map(normalize_symbol)
+    frame["symbol"] = frame["symbol"].map(symbol_normalizer)
     symbols = tuple(frame["symbol"].unique())
     if symbols != (symbols[0],) or not symbols:
         raise ValueError("price bars must contain one symbol")

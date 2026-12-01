@@ -21,7 +21,8 @@ from a_share_quant.data.normalization import normalize_symbol
 from a_share_quant.storage.atomic_json import canonical_bytes
 from a_share_quant.workbench.agent_research import build_research
 from a_share_quant.workbench.agent_web import WebResearch
-from a_share_quant.workbench.context_tools import WorkbenchContextTools
+from a_share_quant.workbench.context_tools import ForeignContextTools, WorkbenchContextTools
+from a_share_quant.workbench.foreign_catalog import normalize_code
 
 
 class AgentPreparationConfig(BaseModel):
@@ -81,7 +82,7 @@ class AgentExplanation(BaseModel):
 
     schema_version: Literal[1] = 1
     mode: Literal["AGENT_ANALYSIS"] = "AGENT_ANALYSIS"
-    symbol: str = Field(pattern=r"^\d{6}$")
+    symbol: str = Field(pattern=r"^(?:[0-9]{5,6}|[A-Z][A-Z0-9]{0,6}(?:\.[A-Z0-9]{1,3})?)$")
     status: Literal["FACTS_ONLY", "LIMITED", "UNAVAILABLE"]
     summary_zh: str = Field(min_length=1, max_length=2000)
     supporting_facts: list[ShortText] = Field(max_length=12)
@@ -116,14 +117,15 @@ class ReadonlyAgentTools:
     """
 
     def __init__(
-        self, tools: WorkbenchContextTools, symbol: str, *,
+        self, tools: WorkbenchContextTools | ForeignContextTools, symbol: str, *,
         config: AgentPreparationConfig | None = None,
         stop_event: threading.Event | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         allow_web: bool = False,
     ) -> None:
         self.tools = tools
-        self.symbol = normalize_symbol(symbol)
+        self.market = tools.market if isinstance(tools, ForeignContextTools) else "CN"
+        self.symbol = self._normalize(symbol)
         self.config = config or AgentPreparationConfig()
         self.stop_event = stop_event or threading.Event()
         self.monotonic = monotonic
@@ -132,7 +134,13 @@ class ReadonlyAgentTools:
         self._evidence: dict[str, dict[str, Any]] = {}
         self._stock_evidence_id: str | None = None
         self.allow_web = allow_web
-        self.web = WebResearch() if allow_web else None
+        self.web = None
+        if allow_web:
+            self.web = WebResearch() if self.market == "CN" else WebResearch(self.market)
+
+    def _normalize(self, symbol: str) -> str:
+        return (normalize_symbol(symbol) if self.market == "CN"
+                else normalize_code(self.market, symbol))
 
     def _check_active(self) -> None:
         if self.stop_event.is_set():
@@ -157,12 +165,12 @@ class ReadonlyAgentTools:
                 and (not isinstance(arguments.get("scope", "COMPANY"), str)
                      or arguments.get("scope", "COMPANY") not in {"COMPANY", "TOPIC"})):
                 raise ValueError("AGENT_ARGUMENTS_REJECTED")
-            if normalize_symbol(arguments["symbol"]) != self.symbol:
+            if self._normalize(arguments["symbol"]) != self.symbol:
                 raise PermissionError("AGENT_STOCK_SCOPE_REJECTED")
         if name in {"get_stock_context", "get_stock_research"}:
             if set(arguments) != {"symbol"} or not isinstance(arguments["symbol"], str):
                 raise ValueError("AGENT_ARGUMENTS_REJECTED")
-            if normalize_symbol(arguments["symbol"]) != self.symbol:
+            if self._normalize(arguments["symbol"]) != self.symbol:
                 raise PermissionError("AGENT_STOCK_SCOPE_REJECTED")
         elif name == "get_workflow_health" and arguments:
             raise ValueError("AGENT_ARGUMENTS_REJECTED")
@@ -198,17 +206,22 @@ class ReadonlyAgentTools:
             "schema_version", "symbol", "name", "input_cutoff", "expected_session",
             "daily_status", "blocking_reasons", "source", "supporting_facts",
         )}
+        if self.market != "CN":
+            result.update(market=self.market, currency=raw["currency"])
         for key, fields in _PUBLIC_FIELDS.items():
             source = raw.get(key)
             result[key] = (
                 {field: source[field] for field in fields if field in source}
                 if isinstance(source, dict) else None
             )
+        if self.market != "CN" and result["price_guidance"]:
+            result["price_guidance"]["currency"] = raw["currency"]
         result.update({"probability": None, "manual_execution_required": True})
         return _evidence(result, observed_at=raw["observed_at"])
 
     def _public_health(self) -> dict[str, Any]:
-        raw = self.tools.service.workflow_health()
+        raw = (self.tools.workflow_health() if isinstance(self.tools, ForeignContextTools)
+               else self.tools.service.workflow_health())
         return _evidence({
             "schema_version": 1, "tool": "get_workflow_health",
             "mode": raw["mode"], "status": raw["status"], "calendar": raw["calendar"],
@@ -222,7 +235,11 @@ class ReadonlyAgentTools:
         }, observed_at=raw["observed_at"])
 
     def _public_research(self) -> dict[str, Any]:
-        payload = build_research(self.tools.get_stock_context(self.symbol))
+        context = self.tools.get_stock_context(self.symbol)
+        if isinstance(self.tools, ForeignContextTools):
+            payload = build_research(context, history=self.tools.history())
+        else:
+            payload = build_research(context)
         return _evidence(payload, observed_at=payload.pop("observed_at"))
 
     def validate_explanation(self, payload: dict[str, Any]) -> AgentExplanation:

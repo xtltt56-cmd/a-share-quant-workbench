@@ -126,6 +126,7 @@ def _hk_rows() -> tuple[str, dict]:
         english = executor.submit(_hk_file, HKEX_SECURITIES, [
             "Stock Code", "Name of Securities", "Category", "Sub-Category", "Board Lot", "ISIN",
             "Subject to Stamp Duty", "Trading Currency",
+            "Spread Table\n1 = Part A\n3 = Part B\n5 = Part D\n4 & 6 = Part E",
         ])
         chinese = executor.submit(_hk_file, _HK_ZH, ["股份代號", "股份名稱"])
         as_of, frame = english.result()
@@ -137,7 +138,7 @@ def _hk_rows() -> tuple[str, dict]:
     zh_names = dict(names.itertuples(index=False, name=None))
     converter = OpenCC("t2s")
     rows = {}
-    for code, name, category, sub_category, lot, isin, levy, currency in frame.itertuples(
+    for code, name, category, sub_category, lot, isin, levy, currency, spread in frame.itertuples(
         index=False, name=None
     ):
         if category != "Equity" or sub_category not in _HK_CATEGORIES:
@@ -157,6 +158,8 @@ def _hk_rows() -> tuple[str, dict]:
         }
         if lot.replace(",", "").isdigit():
             row["board_lot"] = int(lot.replace(",", ""))
+        if spread.strip().isdigit():
+            row["spread_table"] = int(spread.strip())
         if levy in {"Y", "N"}:
             row["stamp_duty"] = levy == "Y"
         rows[code] = row

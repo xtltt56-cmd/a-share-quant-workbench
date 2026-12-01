@@ -17,6 +17,8 @@ from a_share_quant.workbench.agent_config import AgentRuntimeConfig
 from a_share_quant.workbench.agent_runtime import AgentRuntime, BudgetLedger, _prompt
 from a_share_quant.workbench.app import create_server
 from a_share_quant.workbench.context_tools import WorkbenchContextTools
+from a_share_quant.workbench.foreign_catalog import legacy_listing_id
+from a_share_quant.workbench.foreign_markets import ForeignMarkets
 from tests.test_workbench_context_tools import service
 
 
@@ -111,6 +113,27 @@ def completed(runtime, job):
             return runtime.task(job["task_id"])
         time.sleep(0.01)
     pytest.fail("test task did not terminate")
+
+
+@pytest.mark.parametrize(("market", "symbol"), [("US", "BRK.B"), ("HK", "00700")])
+def test_shared_agent_runs_with_pinned_foreign_listing(runtime_factory, tmp_path, market, symbol):
+    runtime, providers = runtime_factory()
+    service = ForeignMarkets(tmp_path, allow_network=False)
+    runtime.foreign = service
+    listing_id = legacy_listing_id(market, symbol)
+    try:
+        with pytest.raises(ValueError, match="未在本市场证券名录"):
+            runtime.start(symbol, "selection", market=market, listing_id="wrong-identity")
+        item = runtime.start(symbol, "selection", market=market, listing_id=listing_id)
+        result = completed(runtime, item)
+        assert result["status"] == "SUCCEEDED"
+        assert result["symbol"] == symbol and result["listing_id"] == listing_id
+        payload = json.loads(providers[-1].messages[0]["content"])["evidence"]
+        assert payload["market"] == market
+        assert "NO_VALIDATED_REALTIME_QUOTE" in payload["blocking_reasons"]
+        assert "positions" not in payload
+    finally:
+        service.close()
 
 
 # Versioned 40-case contract matrix: four supported questions x ten input conditions.

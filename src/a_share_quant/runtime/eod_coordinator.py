@@ -36,6 +36,7 @@ class EODCoordinator:
         maximum_attempts: int = 8,
         checkpoint_path: Path | None = None,
         completion_is_valid: Callable[[date], bool] | None = None,
+        session_target: Callable[[datetime], date] | None = None,
     ) -> None:
         self.refresh = refresh
         self.clock = clock or (lambda: datetime.now(ZoneInfo("Asia/Shanghai")))
@@ -70,6 +71,8 @@ class EODCoordinator:
         self._input_summary: dict[str, object] | None = None
         self.checkpoint_path = checkpoint_path
         self.completion_is_valid = completion_is_valid
+        self.session_target = session_target
+        self._wake = threading.Event()
         if checkpoint_path is not None and checkpoint_path.exists():
             self._restore()
 
@@ -80,7 +83,7 @@ class EODCoordinator:
     def request_refresh(self) -> None:
         """Invalidate a completed session after an actual account-universe change."""
         current = self._now()
-        target = self.calendar.latest_completed_session(current, close_time=self.close_time)
+        target = self._latest_target(current)
         with self._lock:
             if self._error_code == "CHECKPOINT_REJECTED":
                 raise ValueError("rejected checkpoint cannot be overwritten")
@@ -101,6 +104,7 @@ class EODCoordinator:
                 self._status = "PENDING"
                 self._notice_zh = "持仓范围改变，等待补齐必要日线输入和持仓计划。"
             self._persist()
+            self._wake.set()
 
     def run_due(self) -> bool:
         if self._stop.is_set():
@@ -108,7 +112,7 @@ class EODCoordinator:
         try:
             current = self._now()
             day = current.date()
-            target = (
+            target = self.session_target(current) if self.session_target else (
                 day
                 if self.calendar.is_session(day) and current.time() >= self.close_time
                 else self._pending_target
@@ -139,15 +143,15 @@ class EODCoordinator:
             return False
         try:
             current = self._now()
-            day = current.date()
-            target = (
-                day
-                if self.calendar.is_session(day) and current.time() >= self.close_time
-                else self.calendar.previous_session(day)
-            )
+            target = self._latest_target(current)
         except CalendarUnavailableError:
             return self._calendar_failure()
         return self._run_target(target, current)
+
+    def _latest_target(self, current: datetime) -> date:
+        if self.session_target is not None:
+            return self.session_target(current)
+        return self.calendar.latest_completed_session(current, close_time=self.close_time)
 
     def _now(self) -> datetime:
         value = self.clock()
@@ -345,7 +349,9 @@ class EODCoordinator:
 
         def worker() -> None:
             self.run_initial()
-            while not self._stop.wait(interval_seconds):
+            while not self._stop.is_set():
+                self._wake.wait(interval_seconds)
+                self._wake.clear()
                 self.run_due()
 
         self._thread = threading.Thread(target=worker, name="quant-eod-refresh", daemon=True)
@@ -353,6 +359,7 @@ class EODCoordinator:
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=5.0)
         if self._thread is not None and not self._thread.is_alive():

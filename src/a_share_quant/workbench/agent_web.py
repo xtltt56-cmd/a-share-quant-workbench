@@ -70,11 +70,12 @@ def public_html(url: str) -> BeautifulSoup:
 
 
 class WebResearch:
-    def __init__(self) -> None:
+    def __init__(self, market: str = "CN") -> None:
         self.searches = 0
         self.reads = 0
         self.sources: dict[str, dict] = {}
         self.company_name = None
+        self.market = market
 
     def search(self, symbol: str, name: str, query: str, *, initial: bool = False,
                scope: str = "COMPANY") -> dict:
@@ -86,7 +87,7 @@ class WebResearch:
         self.searches += 1
         name = self.company_name or name
         collected, failures = [], []
-        if initial:
+        if initial and self.market == "CN":
             market = "sh" if symbol.startswith(("5", "6", "9")) else "sz"
             try:
                 soup = public_html("https://vip.stock.finance.sina.com.cn/corp/view/"
@@ -113,7 +114,8 @@ class WebResearch:
             from ddgs import DDGS
 
             search_query = query if scope == "TOPIC" else f"{name} {query}"
-            rows = DDGS(timeout=6).text(search_query, region="cn-zh", max_results=4,
+            region = {"CN": "cn-zh", "HK": "hk-tzh", "US": "us-en"}[self.market]
+            rows = DDGS(timeout=6).text(search_query, region=region, max_results=4,
                                        backend="auto")
             for row in rows:
                 collected.append({"title": row.get("title", ""), "url": row.get("href", ""),
@@ -125,6 +127,14 @@ class WebResearch:
         terms = [name, symbol] if scope == "COMPANY" else [
             term for term in query.split() if len(term) >= 2
             and term not in {"最新", "消息", "官方", "新闻", "数据"}]
+        if scope == "COMPANY" and self.market == "US":
+            # Single-letter tickers are common words in English search results.
+            issuer = name.split(" - ", 1)[0].strip()
+            terms = [issuer] if len(issuer) >= 3 else []
+            ticker = (re.compile(r"(?<![A-Z0-9.])" + re.escape(symbol) + r"(?![A-Z0-9.])")
+                      if len(symbol) >= 3 else None)
+        else:
+            ticker = None
         for row in collected:
             try:
                 safe_url(row["url"])
@@ -132,8 +142,11 @@ class WebResearch:
                 continue
             title = str(row["title"])[:300]
             excerpt = str(row["excerpt"])[:800]
-            if not title or (row["source_type"] == "WEB_SEARCH"
-                             and not any(term in title + excerpt for term in terms)):
+            searchable = (title + " " + excerpt).casefold()
+            relevant = any(term.casefold() in searchable for term in terms)
+            if ticker:
+                relevant = relevant or bool(ticker.search(title + " " + excerpt))
+            if not title or (row["source_type"] == "WEB_SEARCH" and not relevant):
                 continue
             published = row["published_at"]
             date_status = "UNKNOWN"
@@ -159,7 +172,8 @@ class WebResearch:
             host = source["host"] or ""
             source["authority"] = ("PRIMARY_PUBLISHER" if any(
                 host == domain or host.endswith("." + domain)
-                for domain in ("gov.cn", "cninfo.com.cn", "sse.com.cn", "szse.cn", "bse.cn"))
+                for domain in ("gov.cn", "cninfo.com.cn", "sse.com.cn", "szse.cn", "bse.cn",
+                               "sec.gov", "hkexnews.hk", "hkex.com.hk"))
                 else "FINANCIAL_MEDIA" if any(
                 host == domain or host.endswith("." + domain)
                 for domain in ("sina.com.cn", "eastmoney.com", "10jqka.com.cn", "stockstar.com"))

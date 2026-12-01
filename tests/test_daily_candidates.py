@@ -148,6 +148,7 @@ def test_generate_from_data_root_uses_latest_instrument_snapshot_visible_at_cuto
     bars_root.mkdir(parents=True)
     instruments_root.mkdir(parents=True)
     bars.to_parquet(bars_root / "bars.parquet", index=False)
+    (bars_root / "bars.parquet.interrupted.tmp.parquet").write_bytes(b"incomplete write")
 
     symbols = [f"{index:06d}" for index in range(1, 32)]
     common = {

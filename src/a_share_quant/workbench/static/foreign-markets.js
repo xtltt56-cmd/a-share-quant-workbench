@@ -18,8 +18,16 @@
   let mutationVersion = 0;
   let quotes, loadingQuotes = false;
   let account, preview;
+  let validation, validationPending = false, validationError = "";
   let searchVersion = 0, searchTimer, searchData, chooseLedgerStock = false;
   let detailTimer, detailData, chartBars;
+  let disclosureTimer, disclosureVersion = 0;
+  const riskLabels = {RISK:"重大事项", REVIEW:"需人工复核", CHECKED:"公告已核验",
+    PARTIAL:"部分覆盖", NOT_CHECKED:"未核验"};
+  window.foreignAgentStocks = () => {
+    const rows = [...(data?.pool || []), ...(data?.favorites || []).filter(row => row.active)];
+    return [...new Map(rows.map(row => [row.symbol, row])).values()];
+  };
 
   function endpoint(action, symbol, listingId) {
     const query = new URLSearchParams({market:selectedMarket});
@@ -47,9 +55,15 @@
 
   function quoteTime(timestamp) {
     return new Date(timestamp).toLocaleString("zh-CN", {
-      timeZone: data.market === "US" ? "America/New_York" : "Asia/Hong_Kong",
+      timeZone: selectedMarket === "US" ? "America/New_York" : "Asia/Hong_Kong",
       month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", second:"2-digit", hour12:false,
     });
+  }
+
+  function referenceRange(plan) {
+    return plan?.state === "RESEARCH_REFERENCE"
+      ? price(plan.entry_lower, plan.currency) + " – " + price(plan.entry_upper, plan.currency)
+      : "暂无";
   }
 
   function candidatePanel(limit) {
@@ -62,10 +76,13 @@
     const rows = candidates.slice(0, limit).map((x, i) => [
       String(i + 1), stock(x), number(x.score), number(x.ret20 * 100) + "%",
       number(x.ret60 * 100) + "%", number(x.volatility20 * 100) + "%", esc(price(x.close)),
+      esc(referenceRange(x.price_guidance)),
+      esc(riskLabels[x.risk_level] || "未核验"),
     ]);
     return panel(title,
       '<div class="table-scroll">' + table(
-        ["排名", "股票", "研究分数", "20日涨跌", "60日涨跌", "20日波动", "日线收盘"], rows
+        ["排名", "股票", "研究分数", "20日涨跌", "60日涨跌", "20日波动", "日线收盘",
+          "研究价格区间", "公告"], rows
       ) + '</div>',
       coverage + " · 复权收益和波动率排序 · " + (historical ? "历史数据截至 " : "数据截至 ")
         + data.as_of + " · 对应下个交易日 " + candidates[0].next_session);
@@ -80,8 +97,10 @@
 
   function render(nextPage) {
     const enteredMonitor = nextPage === "monitor" && page !== "monitor";
+    const enteredModels = nextPage === "models" && page !== "models";
     page = nextPage;
     if (enteredMonitor) loadQuotes();
+    if (enteredModels) loadValidation();
     $("page-subtitle").textContent = marketName + " · 本市场日线研究";
     if (!data) {
       view.innerHTML = empty("正在读取市场数据");
@@ -112,20 +131,30 @@
         stock(x), esc(price(x.bar?.close, x.currency)), esc(x.bar?.date || "暂无"),
         ...(monitor ? [quote ? esc(price(quote.price, x.currency)) : "—", quote
           ? esc(quoteTime(quote.timestamp) + (quote.fresh ? "" : " · 已过期")) : "暂无"] : []),
+        esc(riskLabels[x.risk_level] || "未核验"),
         '<button type="button" data-foreign-remove="' + esc(x.symbol)
           + '" data-listing-id="' + esc(x.listing_id) + '">移除</button>',
         ];
       });
       const headers = ["股票", "最近收盘", "交易日",
-        ...(monitor ? ["最近成交", "行情时间（市场当地）"] : []), "操作"];
+        ...(monitor ? ["最近成交", "行情时间（市场当地）"] : []), "公告", "操作"];
+      const quoteNote = quotes ? [
+        quotes.coverage, "有效报价 " + (quotes.fresh_count || 0) + "/" + (quotes.requested || rows.length),
+        quotes.maximum_age_seconds ? "时效阈值 " + quotes.maximum_age_seconds + " 秒" : "",
+        quotes.request_elapsed_ms == null ? "" : "源请求 " + quotes.request_elapsed_ms + " 毫秒",
+        quotes.status === "DEGRADED" ? "覆盖不足" : "",
+        quotes.notice_zh,
+      ].filter(Boolean).join(" · ") : "正在核验盘中数据";
       view.innerHTML = panel(monitor ? "自选行情观察" : "自选股票",
         '<div class="toolbar"><button type="button" data-foreign-search>添加股票</button></div>'
           + (rows.length ? '<div class="table-scroll">' + table(headers, rows) + '</div>'
                          : empty("暂无" + data.name + "自选")),
-        monitor ? [data.source, quotes?.source, quotes?.notice_zh].filter(Boolean).join(" · ")
+        monitor ? [quotes?.source, quoteNote].filter(Boolean).join(" · ")
           : data.source + " · 收盘数据");
     } else if (page === "holdings") {
       renderHoldings();
+    } else if (page === "models") {
+      renderValidation();
     } else if (page === "system") {
       const settings = data.market === "US"
         ? '<p>可直接使用新浪财经。若有 Alpaca Basic 免费账户，可在本机 <code>.env</code> 中设置 '
@@ -136,16 +165,88 @@
         def("行情来源", data.source) + def("计价币种", data.currency)
         + def("下次刷新来源", data.next_source)
         + def("最近完整交易日", data.as_of) + def("应有交易日", data.expected)
-        + def("最近刷新", time(data.updated_at)) + settings) + poolPanel();
-    } else {
-      const messages = {
-        models:"目前使用公开量价规则排序，暂无验证通过的本市场模型",
-        agent:"当前市场的股票研究可在日选与详情页查看",
-      };
-      view.innerHTML = panel(pageInfo[page][0], empty(messages[page]));
+        + def("最近刷新", time(data.updated_at))
+        + def("后台任务", data.refresh?.notice_zh)
+        + def("重试次数", data.refresh?.attempts == null ? null
+          : data.refresh.attempts + "/" + data.refresh.maximum_attempts)
+        + def("下次重试", data.refresh?.next_retry_at ? time(data.refresh.next_retry_at) : null)
+        + settings
+        + '<p><a href="#agent-settings">分析助手设置 →</a></p>') + poolPanel();
     }
     if (search.open) renderSearch();
     if (detail.open) updateFavorite();
+  }
+
+  function percent(value) {
+    return present(value) ? number(value * 100, 2) + "%" : "—";
+  }
+
+  function renderValidation() {
+    const report = validation?.replay;
+    const observed = validation?.observations;
+    const strategyNames = {score:"现行评分 · 前 5 只", equal:"样本内等权", momentum:"60 日动量 · 前 5 只"};
+    const rows = report ? Object.entries(report.reports).flatMap(([horizon, result]) =>
+      Object.entries(result.summary).map(([strategy, metrics]) => [
+        horizon + " 日", strategyNames[strategy], String(result.tested), String(result.skipped),
+        percent(metrics.net_return), percent(metrics.max_drawdown),
+        result.tested ? String(metrics.up_windows) + "/" + result.tested : "—",
+      ])
+    ) : [];
+    const recent = (observed?.latest || []).map(row => [
+      esc(row.as_of), esc(row.entry + " → " + row.exit), String(row.horizon),
+      esc((row.baskets?.score || []).join("、")),
+      row.outcomes ? "已核算" : row.exit <= data.expected
+        ? esc({DATA_SOURCE_CHANGED:"等待原行情源", LISTING_CHANGED:"需核对证券身份",
+          MISSING_OUTCOME_BARS:"到期区间日线不完整", CALENDAR_UNAVAILABLE:"日历覆盖不足"}
+          [row.pending_reason] || "等待到期核对") : "等待到期",
+      percent(row.outcomes?.score), percent(row.outcomes?.equal), percent(row.outcomes?.momentum),
+    ]);
+    const run = '<div class="toolbar"><button type="button" id="foreign-validation-run"'
+      + (validationPending ? " disabled" : "") + '>'
+      + (validationPending ? "正在读取或计算" : "运行历史回放") + '</button></div>';
+    view.innerHTML = panel("评分规则",
+      '<p>20 日复权涨跌占 45%，60 日复权涨跌占 35%，20 日低波动占 20%。按'
+      + '本市场研究样本做百分位排序。模型状态为研究观察。</p>',
+      validation?.version || "日线规则")
+      + panel("当前样本历史回放", run
+        + (validationError ? '<p role="status">' + esc(validationError) + '</p>' : "")
+        + (report ? '<p>' + esc([report.source, "日线截至 " + report.as_of,
+          "单边成本 " + report.cost_bps_per_side + " 基点", report.execution,
+          validation.replay_current ? "" : "使用上一批次日线"].filter(Boolean).join(" · ")) + '</p>'
+          + '<div class="table-scroll">' + table(["持有", "方案", "有效窗口", "跳过窗口",
+            "累计净收益", "窗口末最大回撤", "盈利窗口"], rows) + '</div>'
+          : empty("刷新日选后可运行回放"))
+        + '<p class="muted">样本来自当前名单，有幸存者偏差。各持有期用互不重叠的窗口，'
+        + '有缺口的窗口跳过，回撤按窗口末计算。回放使用假设成本和日线成交价，不代表实盘表现。</p>')
+      + panel("前瞻观察", observed
+        ? '<div class="stats">' + stat("已锁定", observed.recorded) + stat("已核算", observed.settled)
+          + stat("等待到期", observed.waiting) + stat("待复核", observed.needs_review)
+          + stat("错过锁定", observed.missed_sessions) + '</div>'
+          + (observed.recent_gaps?.length ? '<p class="muted">近期缺口 '
+            + esc(observed.recent_gaps.join("、")) + '</p>' : "")
+          + (recent.length ? '<div class="table-scroll">' + table(["数据日", "核算区间", "持有天数",
+            "评分前 5", "状态", "评分净收益", "等权净收益", "动量净收益"], recent) + '</div>'
+            : empty("等待下一交易日开盘前取得完整候选"))
+          + (validation.observation_notice ? '<p role="status">' + esc(validation.observation_notice) + '</p>' : "")
+        : empty("正在读取前瞻记录"), "开盘前锁定，收盘后按同一数据源核算。5 日和 20 日记录可能重叠。");
+    $("foreign-validation-run").onclick = () => loadValidation(true);
+  }
+
+  async function loadValidation(replay = false) {
+    if (validationPending) return;
+    validationPending = true;
+    validationError = "";
+    if (replay && data && page === "models") renderValidation();
+    try {
+      validation = replay
+        ? await api(endpoint("validation-replay"), {}, "foreign-markets")
+        : await api(endpoint("validation"));
+    } catch (error) {
+      validationError = error.message;
+    } finally {
+      validationPending = false;
+      if (data && page === "models") renderValidation();
+    }
   }
 
   async function loadMarket() {
@@ -158,6 +259,7 @@
       if (JSON.stringify(data) !== JSON.stringify(result)) {
         data = result;
         render(page);
+        document.dispatchEvent(new Event("quant:state-updated"));
       }
       const message = data.error || (!data.network ? "当前使用离线模式，可查看本地已保存的日线" : "");
       $("alert").textContent = message;
@@ -234,7 +336,8 @@
           preview = body;
           $("foreign-ledger-confirm").hidden = false;
           const info = [def("记账后可用资金", cash(result.cash)), def("待结算资金", cash(result.pending))];
-          if (result.event.settles_on) info.unshift(def("预计交收日", result.event.settles_on));
+          if (result.event.action !== "deposit") info.unshift(
+            def("预计交收日", result.event.settles_on || "交收日待核对"));
           if (result.board_lot && data.market === "HK") {
             info.push(def("每手股数 · 名录 " + result.board_lot_as_of, result.board_lot));
             if (result.event.quantity % result.board_lot) info.push(def("成交数量", "包含碎股"));
@@ -262,13 +365,23 @@
     }
     const rows = account.positions.map(x => [
       stock(x), String(x.quantity), String(x.available), esc(price(x.average)),
-      esc(x.bar ? price(x.bar.close) + " · " + x.bar.date : "暂无"),
-      esc(x.bar ? cash(x.bar.close * x.quantity - Number(x.cost)) : "暂无"),
+      esc(x.bar ? price(x.bar.close) + " · " + x.bar.date
+        + (x.bar.date === x.expected ? "" : " · 历史") : "暂无"),
+      esc(x.active && x.bar ? cash(x.bar.close * x.quantity - Number(x.cost)) : "暂无"),
+      esc(x.price_guidance?.state === "RESEARCH_REFERENCE"
+        ? price(x.price_guidance.protection_price, x.currency) : "暂无"),
+      esc(riskLabels[x.risk_level] || "未核验"),
     ]);
     const history = account.history.map(x => [
       esc(x.date), {buy:"买入", sell:"卖出", deposit:"入金"}[x.action],
       esc(x.symbol || "—"), esc(x.quantity ?? "—"), esc(cash(x.notional || x.amount)),
-      esc(x.fee ? cash(x.fee) : "—"), esc(x.settles_on || "—"),
+      esc(x.fee ? cash(x.fee) : "—"),
+      esc(x.settles_on || (x.action === "sell" ? "待核对" : "—")),
+      x.action === "sell" ? settlementButton(x.id, x.symbol, x.date) : "—",
+    ]);
+    const reviews = (account.settlement_review || []).map(x => [
+      esc(x.date), esc(x.symbol), esc(x.original || "未知"), esc(x.estimate || "待核对"),
+      settlementButton(x.id, x.symbol, x.date),
     ]);
     $("foreign-account-summary").innerHTML = '<div class="stats">'
       + stat("已结算可用资金", cash(account.cash))
@@ -276,12 +389,59 @@
       + stat("已实现盈亏", cash(account.realized))
       + stat("持仓记录", account.positions.length + " 只") + '</div>'
       + panel("本机账本持仓", rows.length ? '<div class="table-scroll">'
-        + table(["股票", "数量", "可卖数量", "平均成本", "最近收盘", "未实现盈亏"], rows)
-        + '</div>' : empty("暂无" + data.name + "持仓记录"))
+        + table(["股票", "数量", "可卖数量", "平均成本", "最近收盘", "未实现盈亏",
+          "日线失效参考", "公告"], rows)
+        + '</div>' : empty("暂无" + data.name + "持仓记录"), "盈亏按最近可用的日线收盘估算")
       + (history.length ? panel("最近记录", '<div class="table-scroll">'
-        + table(["日期", "类型", "证券", "股数", "成交金额", "实付费用", "预计交收日"], history)
-        + '</div>') : "");
+        + table(["日期", "类型", "证券", "股数", "成交金额", "实付费用", "交收日", "操作"], history)
+        + '</div>') : "")
+      + (reviews.length ? panel("交收差异", '<div class="table-scroll">'
+        + table(["成交日", "股票", "原交收日", "修订估计", "操作"], reviews)
+        + '</div>', "待核对 " + account.settlement_review_count + " 笔") : "");
   }
+
+  function settlementButton(id, symbol, day) {
+    return '<button type="button" data-settlement-id="' + esc(id) + '" data-label="'
+      + esc(symbol + " · " + day) + '">核对交收</button>';
+  }
+
+  let settlementSelection, settlementPreview;
+  const settlementDialog = $("foreign-settlement-dialog");
+  const settlementForm = $("foreign-settlement-form");
+  const settlementConfirm = $("foreign-settlement-confirm");
+  const settlementMessage = $("foreign-settlement-message");
+  $("foreign-settlement-close").onclick = () => settlementDialog.close();
+  settlementForm.oninput = () => { settlementPreview = null; settlementConfirm.hidden = true; };
+  settlementForm.onsubmit = event => {
+    event.preventDefault();
+    settlementPreview = null;
+    settlementConfirm.hidden = true;
+    action(event.submitter, async () => {
+      const payload = {event_id:settlementSelection, date:settlementForm.elements.date.value};
+      const result = await api(endpoint("settlement-preview"), payload, "foreign-markets");
+      settlementPreview = {...payload, token:result.token};
+      settlementMessage.innerHTML = def("原交收日", result.original)
+        + def("修订交收日", result.settles_on)
+        + def("修订口径", result.settlement_status === "CONFIRMED" ? "券商实际交收" : "结算日历估计")
+        + def("已结算资金", cash(result.before_cash) + " → " + cash(result.cash));
+      settlementConfirm.hidden = false;
+    }, "foreign-settlement-message");
+  };
+  settlementConfirm.onclick = event => action(event.currentTarget, async () => {
+    account = await api(endpoint("settlement-confirm"), settlementPreview, "foreign-markets");
+    settlementDialog.close();
+    renderHoldings();
+  }, "foreign-settlement-message");
+  document.addEventListener("click", event => {
+    const button = event.target.closest("[data-settlement-id]");
+    if (!button) return;
+    settlementSelection = button.dataset.settlementId;
+    settlementPreview = null;
+    settlementForm.reset();
+    settlementConfirm.hidden = true;
+    settlementMessage.textContent = button.dataset.label;
+    settlementDialog.showModal();
+  });
 
   function cash(value) {
     return number(value, 2) + " " + data.currency;
@@ -392,11 +552,19 @@
     current = {symbol, listingId};
     detailData = undefined;
     chartBars = undefined;
+    disclosureVersion++;
+    clearTimeout(disclosureTimer);
     detailVersion++;
     $("foreign-stock-title").textContent = symbol;
     $("foreign-stock-meta").textContent = "";
     detailNote.textContent = "读取日线中…";
     stockRefresh.hidden = true;
+    $("foreign-stock-agent").hidden = true;
+    $("foreign-disclosure-status").textContent = "等待确认证券";
+    $("foreign-disclosures").textContent = "";
+    delete $("foreign-disclosures").dataset.forListing;
+    $("foreign-stock-guidance").textContent = "等待日线数据";
+    $("foreign-disclosure-refresh").disabled = true;
     updateFavorite();
     detail.showModal();
     loadStock();
@@ -413,6 +581,11 @@
       if (version !== detailVersion || !detail.open) return;
       current.listingId = quote.listing_id;
       detailData = quote;
+      const agent = $("foreign-stock-agent");
+      agent.hidden = !quote.active;
+      agent.dataset.agentStock = quote.symbol;
+      agent.dataset.listingId = quote.listing_id;
+      agent.dataset.stockName = quote.name;
       $("foreign-stock-title").textContent = quote.name + " · " + quote.symbol;
       $("foreign-stock-meta").textContent = [quote.exchange, quote.currency,
         quote.research_sample ? "日选研究样本" : "未纳入日选样本"].join(" · ");
@@ -421,9 +594,19 @@
         + price(last.close, quote.currency) + " · " + quote.bars.length + " 根日线" : "";
       const stale = last && last.date < quote.expected ? "缓存日期早于最近交易日 " + quote.expected : "";
       detailNote.textContent = [priceInfo, stale, quote.notice].filter(Boolean).join(" · ");
+      const plan = quote.price_guidance;
+      $("foreign-stock-guidance").innerHTML = (plan?.state === "RESEARCH_REFERENCE"
+        ? def("参考区间", referenceRange(plan))
+          + def("失效参考", price(plan.invalidation_price, plan.currency))
+          + def("参考交易日", plan.valid_for) : "")
+        + '<p class="muted">' + esc(plan?.notice_zh || "暂无价格参考") + '</p>';
       if (quote.board_lot_as_of && quote.board_lot) {
         detailNote.textContent += " · 每手 " + quote.board_lot + " 股（港交所 " + quote.board_lot_as_of + "）";
       }
+      const latest = quote.quote;
+      detailNote.textContent += latest
+        ? " · " + latest.coverage + " " + price(latest.price, quote.currency) + " · " + quoteTime(latest.timestamp)
+        : " · 暂无已核验的盘中快照";
       updateFavorite();
       stockRefresh.hidden = !quote.active || quote.status === "offline";
       stockRefresh.disabled = quote.status === "loading";
@@ -432,12 +615,54 @@
         drawChart(quote.bars);
         chartBars = nextBars;
       }
+      if ($("foreign-disclosures").dataset.forListing !== quote.listing_id) {
+        $("foreign-disclosures").dataset.forListing = quote.listing_id;
+        loadDisclosures();
+      }
       if (quote.status === "loading") detailTimer = setTimeout(loadStock, 700);
     } catch (error) {
       if (version === detailVersion) {
         detailNote.textContent = error.message;
         stockRefresh.disabled = false;
       }
+    }
+  }
+
+  async function loadDisclosures(force = false) {
+    const selected = current;
+    const version = ++disclosureVersion;
+    const refresh = $("foreign-disclosure-refresh");
+    clearTimeout(disclosureTimer);
+    disclosureTimer = null;
+    refresh.disabled = true;
+    try {
+      const {symbol, listingId} = selected;
+      const payload = {symbol, listing_id:listingId};
+      const result = force
+        ? await api(endpoint("disclosures-refresh"), payload, "foreign-markets")
+        : await api(endpoint("disclosures", symbol, listingId));
+      if (version !== disclosureVersion || !detail.open) return;
+      const states = {loading:"正在核验公告", stale:"上次核验已过期", error:"本次核验失败",
+        busy:"核验队列暂满", unavailable:"离线"};
+      $("foreign-disclosure-status").textContent = [
+        states[result.status], riskLabels[result.level], result.source,
+        result.checked_at ? "核验时间 " + time(result.checked_at) : "",
+        result.window_days ? "近 " + result.window_days + " 日" : "", result.notice, result.error,
+      ].filter(Boolean).join(" · ");
+      $("foreign-disclosures").innerHTML = result.events.length ? '<ul>' + result.events.map(row => {
+        const link = row.source_url?.startsWith("https://") ? '<a rel="noopener noreferrer" target="_blank" href="'
+          + esc(row.source_url) + '">' + esc(row.title) + '</a>' : esc(row.title);
+        const announced = row.precision === "date" ? row.announced_at + "（仅有申报日期）"
+          : quoteTime(row.announced_at);
+        return '<li>' + link + '<small class="muted"> · ' + esc(announced) + ' · '
+          + esc(riskLabels[row.level] || "一般披露") + '</small></li>';
+      }).join("") + '</ul>' : "";
+      if (result.status === "loading") disclosureTimer = setTimeout(loadDisclosures, 1000);
+      refresh.disabled = result.status === "loading" || detailData?.active === false;
+    } catch (error) {
+      if (version !== disclosureVersion) return;
+      $("foreign-disclosure-status").textContent = error.message;
+      refresh.disabled = false;
     }
   }
 
@@ -469,9 +694,14 @@
     searchResults(0);
   }, "security-search-status");
   stockRefresh.onclick = () => loadStock(true);
+  $("foreign-disclosure-refresh").onclick = () => loadDisclosures(true);
   detail.addEventListener("close", () => {
     detailVersion++;
+    disclosureVersion++;
     clearTimeout(detailTimer);
+    clearTimeout(disclosureTimer);
+    disclosureTimer = null;
+    delete $("foreign-disclosures").dataset.forListing;
     foreignChart?.dispose();
     foreignChart = null;
   });
@@ -518,4 +748,5 @@
   loadMarket();
   setInterval(() => { if (!document.hidden) loadMarket(); }, 4000);
   setInterval(() => { if (!document.hidden && page === "monitor") loadQuotes(); }, 15000);
+  setInterval(() => { if (!document.hidden && page === "models") loadValidation(); }, 30000);
 })();

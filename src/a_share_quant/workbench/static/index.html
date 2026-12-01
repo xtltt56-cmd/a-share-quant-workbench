@@ -12,6 +12,7 @@
   <script src="/assets/agent.js" defer></script>
   <script src="/assets/watchlist.js" defer></script>
   <script src="/assets/foreign-markets.js" defer></script>
+  <script src="/assets/workspace-backup.js" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">跳到内容</a>
@@ -118,9 +119,32 @@
       <article class="panel"><div class="panel-heading"><div><h2>工作流健康状态</h2><p>按阶段核验；未接入券商或 AI 不会阻止人工辅助模式。</p></div><button id="workflow-retry" class="button secondary" disabled>重试日线任务</button></div><div id="workflow-retry-message" role="status"></div><div id="workflow-details" aria-live="polite"></div></article>
       <article class="panel exit-panel"><div><h2>安全退出</h2><p class="muted">停止工作台和受其管理的研究任务</p></div><button id="safe-exit">退出系统</button><p id="exit-message" role="status"></p></article>
     </section>
+    <section id="workspace-backup" class="panel" hidden aria-labelledby="workspace-backup-title">
+      <div class="panel-heading"><h2 id="workspace-backup-title">本地备份与恢复</h2></div>
+      <p class="muted">备份保存在项目的 <code>.runtime/workbench-backups</code>。确认恢复后，安全退出并重新打开工作台。</p>
+      <div class="toolbar">
+        <button id="workspace-backup-export" type="button">导出三地备份</button>
+        <label>备份归档<select id="workspace-backup-archives"></select></label>
+        <button id="workspace-backup-preview" type="button">预览恢复</button>
+        <button id="workspace-backup-confirm" type="button" hidden>确认下次启动时恢复</button>
+      </div>
+      <p id="workspace-backup-message" role="status"></p>
+    </section>
     <footer><span>研究辅助 · 人工执行</span><span>本地工作空间</span></footer>
   </main>
 </div>
+
+<dialog id="foreign-settlement-dialog" aria-labelledby="foreign-settlement-title">
+  <div class="drawer-heading"><h2 id="foreign-settlement-title">核对卖出交收</h2>
+    <button id="foreign-settlement-close" type="button">关闭</button></div>
+  <form id="foreign-settlement-form">
+    <label>券商实际交收日<input type="date" name="date"></label>
+    <p class="muted">日期留空时按已核验的交收日历估算。</p>
+    <button type="submit">预览差异</button>
+    <button id="foreign-settlement-confirm" type="button" hidden>确认更正</button>
+  </form>
+  <div id="foreign-settlement-message" role="status"></div>
+</dialog>
 
 <dialog id="security-search-dialog" aria-labelledby="security-search-title">
   <div class="drawer-heading"><h2 id="security-search-title">搜索股票</h2><button id="close-security-search" class="icon-button" aria-label="关闭股票搜索"><span data-icon="close"></span></button></div>
@@ -136,9 +160,20 @@
   </div>
   <button id="foreign-stock-favorite" type="button"></button>
   <button id="foreign-stock-refresh" type="button" hidden>刷新个股</button>
+  <button id="foreign-stock-agent" type="button" hidden>加入 AI 分析</button>
   <p id="foreign-stock-meta" class="muted"></p>
   <p id="foreign-stock-note" class="muted" role="status"></p>
   <div id="foreign-stock-chart" role="img" aria-label="股票不复权日 K 线与成交量"></div>
+  <section class="panel" aria-labelledby="foreign-price-heading">
+    <div class="panel-heading"><h3 id="foreign-price-heading">日线价格参考</h3></div>
+    <div id="foreign-stock-guidance"></div>
+  </section>
+  <section class="panel" aria-labelledby="foreign-disclosure-heading">
+    <div class="panel-heading"><h3 id="foreign-disclosure-heading">公告与风险</h3>
+      <button id="foreign-disclosure-refresh" type="button">核验公告</button></div>
+    <p id="foreign-disclosure-status" role="status" class="muted"></p>
+    <div id="foreign-disclosures"></div>
+  </section>
 </dialog>
 
 <dialog id="stock-dialog" aria-labelledby="stock-title">

@@ -46,26 +46,34 @@ jobs:
           .\.venv\Scripts\python.exe -m pip install -e ".[dev,data-free,agent]" lightgbm scikit-learn
           -c constraints/runtime-py312.txt
           -c constraints/agent-py312.txt
-      - name: Verify dependencies
-        run: .\.venv\Scripts\python.exe -m pip check
-      - name: Lint
-        run: .\.venv\Scripts\python.exe -m ruff check .
-      - name: Test
-        run: .\.venv\Scripts\python.exe -m pytest -q
+      - name: Verify, lint, and test
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe -m pip check
+          .\.venv\Scripts\python.exe -m ruff check .
+          .\.venv\Scripts\python.exe -m pytest -q
+
+      - name: Verify three-market workbench in Chromium
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe -m pip install playwright==1.65.2
+          .\.venv\Scripts\python.exe -m playwright install chromium
+          .\.venv\Scripts\python.exe tests/browser_smoke.py
+          .\.venv\Scripts\python.exe tests/browser_revision.py
 
       - name: Build online and portable Windows packages
         shell: pwsh
         run: >-
           .\scripts\build_windows_release.ps1
           -Version '${{ steps.version.outputs.value }}'
-          -OutputDirectory '${{ runner.temp }}\qw-release'
+          -OutputDirectory '${{ github.workspace }}\release-artifacts'
           -Flavor Both
 
       - name: Upload verified build artifacts
         uses: actions/upload-artifact@v6
         with:
           name: a-share-quant-workbench-${{ steps.version.outputs.value }}-windows-x64
-          path: ${{ runner.temp }}/qw-release/*
+          path: release-artifacts/*
           if-no-files-found: error
           retention-days: 30
 
@@ -76,8 +84,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $productName = (Get-Content -LiteralPath VERSION.json -Raw -Encoding UTF8 | ConvertFrom-Json).product_name
-          $packages = (Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'qw-release') -File).FullName
-          gh release create '${{ github.ref_name }}' @packages `
+          gh release create '${{ github.ref_name }}' release-artifacts/* `
             --repo '${{ github.repository }}' `
             --verify-tag `
             --title "$productName ${{ github.ref_name }} 公开预览版" `

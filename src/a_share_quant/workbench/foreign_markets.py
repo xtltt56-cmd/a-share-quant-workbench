@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import math
+import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic
 from zoneinfo import ZoneInfo
@@ -30,6 +34,8 @@ from a_share_quant.data.providers.foreign_daily import (
     sina_hk_trades,
 )
 from a_share_quant.market.foreign_sessions import TIMEZONES, market_session
+from a_share_quant.market.foreign_settlement import equity_settlement_date
+from a_share_quant.runtime.eod_coordinator import EODCoordinator, EODRefreshResult
 from a_share_quant.storage.atomic_json import read_checked_json, write_checked_json
 from a_share_quant.storage.project_storage import ProjectStoragePolicy
 from a_share_quant.workbench.foreign_catalog import (
@@ -40,6 +46,14 @@ from a_share_quant.workbench.foreign_catalog import (
     rank_matches,
     search_key,
     update_listings,
+)
+from a_share_quant.workbench.foreign_disclosures import ForeignDisclosures
+from a_share_quant.workbench.foreign_signals import daily_price_reference
+from a_share_quant.workbench.foreign_validation import (
+    MODEL_VERSION,
+    advance_observations,
+    historical_replay,
+    observation_summary,
 )
 
 MARKET_META = {
@@ -86,6 +100,7 @@ _FAVORITES_BYTES = 128 * 1024
 _LEDGER_BYTES = 2 * 1024 * 1024
 _CATALOG_BYTES = 24 * 1024 * 1024
 _HISTORY_BYTES = 256 * 1024
+_OBSERVATION_BYTES = 16 * 1024 * 1024
 _BAR_FIELDS = ("open", "high", "low", "close", "volume", "adjusted_close")
 
 
@@ -144,11 +159,9 @@ class ForeignMarkets:
         self.allow_network = allow_network
         self.policy = ProjectStoragePolicy(root)
         self.locks = {market: threading.RLock() for market in MARKET_META}
-        self.running: set[str] = set()
-        self.failures: dict[str, str] = {}
         self.stop = threading.Event()
         self.quote_locks = {market: threading.Lock() for market in MARKET_META}
-        self.quote_cache: dict[str, tuple[datetime, tuple[str, ...], dict]] = {}
+        self.quote_cache: dict[str, tuple[datetime, tuple[tuple[str, str], ...], dict]] = {}
         self.catalogs: dict[str, dict] = {}
         self.catalog_running: set[str] = set()
         self.catalog_errors: dict[str, str] = {}
@@ -159,10 +172,41 @@ class ForeignMarkets:
         self.history_lock = threading.Lock()
         self.history_pending: set[str] = set()
         self.history_results: dict[str, tuple[float, str, str]] = {}
+        self.disclosures = ForeignDisclosures(root, allow_network=allow_network)
+        self.observed_snapshots: dict[str, tuple] = {}
+        self.observation_errors: dict[str, str] = {}
+        self.references: dict[str, tuple[tuple, dict]] = {}
+        self.daily_workflows = {
+            market: EODCoordinator(
+                refresh=lambda day, market=market: self._refresh(market, day),
+                session_target=lambda now, market=market: self._target_session(market, now),
+                checkpoint_path=self.policy.revalidate(
+                    f".runtime/foreign-markets/{market}/daily-checkpoint.json",
+                ),
+                completion_is_valid=lambda day, market=market: self._daily_complete(market, day),
+                retry_base_seconds=120, maximum_attempts=12,
+            ) for market in MARKET_META
+        } if allow_network else {}
+        self.validation_thread: threading.Thread | None = None
+        self.settlement_token_key = secrets.token_bytes(32)
+
+    def start(self) -> None:
+        for workflow in self.daily_workflows.values():
+            workflow.start()
+        if self.allow_network and self.validation_thread is None:
+            self.validation_thread = threading.Thread(
+                target=self._validation_loop, name="foreign-validation", daemon=True,
+            )
+            self.validation_thread.start()
 
     def close(self) -> None:
+        self.stop.set()
+        for workflow in self.daily_workflows.values():
+            workflow.stop()
+        if self.validation_thread is not None:
+            self.validation_thread.join(timeout=3)
+        self.disclosures.close()
         with self.history_lock:
-            self.stop.set()
             self.history_executor.shutdown(wait=False, cancel_futures=True)
 
     def _load(self, market: str, name: str, maximum: int) -> dict:
@@ -217,8 +261,10 @@ class ForeignMarkets:
             updated = catalog.get("updated_at")
             if market in self.catalog_running:
                 return
+            usable_schema = market == "US" or catalog.get("spread_table_available")
             if not force and (
-                (updated and clock - datetime.fromisoformat(updated) < timedelta(days=1))
+                (usable_schema and updated and clock - datetime.fromisoformat(updated)
+                 < timedelta(days=1))
                 or monotonic() - self.catalog_attempts.get(market, -60) < 60
             ):
                 return
@@ -245,6 +291,7 @@ class ForeignMarkets:
                 catalog = {
                     "as_of": as_of, "updated_at": datetime.now(timezone.utc).isoformat(),
                     "rows": current, "archived": archived,
+                    "spread_table_available": any("spread_table" in row for row in rows.values()),
                 }
                 self._save(market, "catalog", catalog, _CATALOG_BYTES)
                 self.catalogs[market] = catalog
@@ -298,16 +345,108 @@ class ForeignMarkets:
                 return {"source": source, "bars": bars}
         return history
 
-    def state(self, market: str, *, now: datetime | None = None) -> dict:
+    def _market_sample(self, market: str) -> tuple[dict, dict]:
+        pool, active = {}, {}
+        for symbol, seed in UNIVERSES[market].items():
+            identity = legacy_listing_id(market, symbol)
+            item = {**seed, "listing_id": identity, "currency": MARKET_META[market]["currency"]}
+            pool[symbol] = item
+            row, current = self._lookup(market, symbol, identity)
+            if current:
+                active[symbol] = {**item, **public_security(row)}
+        return pool, active
+
+    def validation(self, market: str, *, replay: bool = False) -> dict:
+        with self.locks[market]:
+            now = datetime.now(timezone.utc)
+            snapshot = self._load(market, "daily", _SNAPSHOT_BYTES)
+            source = snapshot.get("source", MARKET_META[market]["source"])
+            _, cutoff, _, schedule = market_session(
+                market, now, vendor_day_bar=source == ALPACA_SOURCE,
+            )
+            ledger = self._load(market, "observations", _OBSERVATION_BYTES)
+            report = self._load(market, "validation-replay", _HISTORY_BYTES)
+            if replay:
+                _, pool = self._market_sample(market)
+                rows = snapshot.get("bars", {})
+                if not rows or not snapshot.get("as_of"):
+                    raise ValueError("请先刷新日选，取得本市场样本日线")
+                first = min(bars[0]["date"] for bars in rows.values() if bars)
+                last = min(snapshot["as_of"], cutoff.isoformat())
+                days = [day.date().isoformat() for day in schedule.loc[first:last].index]
+                report = historical_replay(market, rows, pool, days, _ranking)
+                report.update(source=source, as_of=last, generated_at=now.isoformat(),
+                              input_updated_at=snapshot.get("updated_at"), sample_size=len(pool))
+                self._save(market, "validation-replay", report, _HISTORY_BYTES)
+            return {
+                "version": MODEL_VERSION, "market": market, "replay": report or None,
+                "replay_current": bool(
+                    report and report["version"] == MODEL_VERSION
+                    and report.get("input_updated_at") == snapshot.get("updated_at")
+                ),
+                "observations": observation_summary(ledger, cutoff.isoformat()),
+                "observation_notice": self.observation_errors.get(market),
+            }
+
+    def _advance_validation(
+        self, market: str, snapshot: dict, pool: dict, ranks: list[dict],
+        cutoff: str, schedule: pd.DataFrame, now: datetime,
+    ) -> None:
+        as_of = snapshot.get("as_of")
+        try:
+            ledger = self._load(market, "observations", _OBSERVATION_BYTES)
+            sessions = [day.date().isoformat() for day in schedule.index]
+            updated, changed = advance_observations(
+                market, ledger, ranks=ranks, rows=snapshot.get("bars", {}), sessions=sessions,
+                as_of=as_of or "", expected=cutoff,
+                source=snapshot.get("source", MARKET_META[market]["source"]),
+                pool=pool, now=now, opens=dict(zip(sessions, schedule["open"], strict=True)),
+                track_gaps=True,
+            )
+            if changed:
+                self._save(market, "observations", updated, _OBSERVATION_BYTES)
+            self.observation_errors.pop(market, None)
+        except (OSError, ValueError, KeyError, TypeError):
+            self.observation_errors[market] = "前瞻记录暂时无法更新，请检查本地记录文件"
+
+    def _validation_loop(self) -> None:
+        while not self.stop.is_set():
+            for market in MARKET_META:
+                try:
+                    self._validation_tick(market, datetime.now(timezone.utc))
+                except (OSError, TypeError, ValueError, KeyError):
+                    self.observation_errors[market] = "前瞻输入暂不可用，等待下次检查"
+            self.stop.wait(45)
+
+    def _validation_tick(self, market: str, now: datetime) -> None:
+        with self.locks[market]:
+            snapshot = self._load(market, "daily", _SNAPSHOT_BYTES)
+            source = snapshot.get("source", MARKET_META[market]["source"])
+            session, cutoff, next_day, schedule = market_session(
+                market, now, vendor_day_bar=source == ALPACA_SOURCE,
+            )
+            key = (snapshot.get("updated_at"), cutoff, session)
+            if self.observed_snapshots.get(market) == key:
+                return
+            _, pool = self._market_sample(market)
+            dates = [stamp.date().isoformat() for stamp in schedule.loc[:str(cutoff)].index[-61:]]
+            ranks = _ranking(snapshot.get("bars", {}), pool, dates, str(next_day))
+            accepted = ranks if len(ranks) * 5 >= len(UNIVERSES[market]) * 4 else []
+            self._advance_validation(market, snapshot, pool, accepted, str(cutoff), schedule, now)
+            if market not in self.observation_errors:
+                self.observed_snapshots[market] = key
+
+    def state(
+        self, market: str, *, now: datetime | None = None, track: bool = True,
+    ) -> dict:
         self.refresh_catalog(market)
         clock = now or datetime.now(timezone.utc)
+        workflow = self.daily_workflows.get(market)
+        refresh_status = workflow.snapshot() if workflow is not None else {}
         with self.locks[market]:
             snapshot = self._load(market, "daily", _SNAPSHOT_BYTES)
             favorites = self._favorites(market)
-            pool = {
-                symbol: {**row, "listing_id": legacy_listing_id(market, symbol)}
-                for symbol, row in UNIVERSES[market].items()
-            }
+            pool, active_pool = self._market_sample(market)
             configured = market == "US" and bool(alpaca_credentials(self.root))
             preferred = ALPACA_SOURCE if configured else MARKET_META[market]["source"]
             source = snapshot.get("source", preferred)
@@ -324,14 +463,11 @@ class ForeignMarkets:
                 following = schedule.index[schedule.index > pd.Timestamp(as_of)]
                 if len(following):
                     rank_session = following[0].date()
-            active_pool = {
-                symbol: row for symbol, row in pool.items()
-                if self._lookup(market, symbol, legacy_listing_id(market, symbol))[1]
-            }
             ranks = _ranking(
                 snapshot.get("bars", {}), active_pool, recent, rank_session.isoformat()
             )
             eligible = {row["symbol"] for row in ranks}
+            monitored = []
             favorited = []
             for saved in favorites:
                 row, active = self._lookup(market, saved["symbol"], saved["listing_id"])
@@ -339,15 +475,43 @@ class ForeignMarkets:
                 bars = self._history(market, row, snapshot).get("bars", [])
                 favorited.append({**public_security(row), "active": active,
                                   "bar": bars[-1] if bars else None})
+                if active:
+                    monitored.append(row)
+            candidates = ranks if fresh and len(ranks) * 5 >= len(pool) * 4 else []
+            if candidates:
+                reference_key = (snapshot.get("updated_at"), as_of, source, str(rank_session),
+                                 self._catalog(market).get("as_of"),
+                                 tuple((row["symbol"], row.get("spread_table"))
+                                       for row in candidates))
+                if self.references.get(market, (None, {}))[0] != reference_key:
+                    self.references[market] = (reference_key, {
+                        row["symbol"]: daily_price_reference(
+                            market, row, snapshot["bars"][row["symbol"]], recent,
+                            source=source, next_day=str(rank_session),
+                        ) for row in candidates
+                    })
+                for row in candidates:
+                    row["price_guidance"] = self.references[market][1][row["symbol"]]
+            priority = {row["listing_id"]: row for row in [*candidates[:5], *monitored[:7]]}
+            levels = {row["listing_id"]: self.disclosures.request(market, row)["level"]
+                      for row in list(priority.values())[:8]} if track else {}
+            for row in [*candidates, *favorited]:
+                row["risk_level"] = levels.get(row["listing_id"]) or self.disclosures.read(
+                    market, row["listing_id"],
+                )["level"]
             return {
                 **MARKET_META[market], "market": market, "alpaca_configured": configured,
                 "source": source, "next_source": preferred,
                 "network": self.allow_network, "session": session, "expected": cutoff.isoformat(),
                 "as_of": as_of, "fresh": fresh, "updated_at": snapshot.get("updated_at"),
-                "running": market in self.running, "error": self.failures.get(market),
+                "running": refresh_status.get("status") == "RUNNING",
+                "error": (
+                    refresh_status.get("notice_zh") if refresh_status.get("error_code") else None
+                ),
+                "refresh": refresh_status,
                 "pool": [{**item, "eligible": symbol in eligible} for symbol, item in pool.items()],
                 "favorites": favorited, "coverage": len(ranks),
-                "candidates": ranks if fresh and len(ranks) * 5 >= len(pool) * 4 else [],
+                "candidates": candidates,
                 "historical_candidates": (
                     ranks if as_of and as_of < cutoff.isoformat()
                     and len(ranks) * 5 >= len(pool) * 4 else []
@@ -356,7 +520,8 @@ class ForeignMarkets:
             }
 
     def security(
-        self, market: str, symbol: str, listing_id: str = "", *, force: bool = False
+        self, market: str, symbol: str, listing_id: str = "", *, force: bool = False,
+        request_history: bool = True,
     ) -> dict:
         symbol = normalize_code(market, symbol)
         with self.locks[market]:
@@ -367,7 +532,7 @@ class ForeignMarkets:
             history = self._history(market, row, snapshot)
             source = history.get("source", MARKET_META[market]["source"])
             bars = history.get("bars", [])
-            _, cutoff, _, _ = market_session(
+            _, cutoff, next_day, schedule = market_session(
                 market, datetime.now(timezone.utc), vendor_day_bar=source == ALPACA_SOURCE
             )
             fresh = bool(bars and bars[-1]["date"] == str(cutoff))
@@ -378,17 +543,36 @@ class ForeignMarkets:
             elif not self.allow_network:
                 if not fresh:
                     status, notice = "offline", "当前为离线模式，暂不能更新该股票的日线"
-            else:
+            elif request_history:
                 status, notice = self._request_history(market, row, force=force, fresh=fresh)
+            sessions = [day.date().isoformat() for day in schedule.loc[:str(cutoff)].index[-61:]]
             return {
                 **MARKET_META[market], **public_security(row), "market": market, "active": active,
                 "source": source, "bars": bars, "status": status, "notice": notice,
+                "next_session": str(next_day),
+                "quote": (
+                    self.cached_quote(market, symbol, row["listing_id"]) if active else None
+                ),
+                "price_guidance": daily_price_reference(
+                    market, {**MARKET_META[market], **row}, bars, sessions,
+                    source=source, next_day=str(next_day), active=active,
+                ),
                 "expected": str(cutoff), "research_sample": (
                     symbol in UNIVERSES[market]
                     and row["listing_id"] == legacy_listing_id(market, symbol)
                 ),
                 **self._security_rules(market, row, snapshot),
             }
+
+    def announcement_check(self, market: str, symbol: str, listing_id: str = "", *,
+                           force: bool = False, request: bool = True) -> dict:
+        with self.locks[market]:
+            row, active = self._lookup(market, normalize_code(market, symbol), listing_id)
+            if row is None:
+                raise ValueError("未在本市场证券名录中找到该股票")
+            if request and active:
+                return self.disclosures.request(market, row, force=force)
+            return self.disclosures.read(market, row["listing_id"])
 
     def _request_history(
         self, market: str, row: dict, *, force: bool, fresh: bool
@@ -478,20 +662,47 @@ class ForeignMarkets:
     def account(self, market: str) -> dict:
         now = datetime.now(timezone.utc)
         with self.locks[market]:
-            events = self._load(market, "ledger", _LEDGER_BYTES).get("events", [])
-            return self._account_view(market, events, now)
+            ledger = self._load(market, "ledger", _LEDGER_BYTES)
+            return self._account_view(market, ledger, now)
 
-    def _account_view(self, market: str, events: list[dict], now: datetime) -> dict:
+    @staticmethod
+    def _settlement_record(market: str, event: dict, amendments: dict) -> dict:
+        if event["action"] != "sell":
+            return event
+        amendment = amendments.get(event["id"])
+        if amendment:
+            return {
+                **event, "settles_on": amendment["date"], "settlement_status": amendment["mode"],
+            }
+        estimate = equity_settlement_date(market, date.fromisoformat(event["date"]))
+        legacy_difference = (
+            "settlement_status" not in event and event.get("settles_on") != estimate
+        )
+        return {
+            **event, "settles_on": None if legacy_difference else estimate,
+            "settlement_estimate": estimate,
+            "settlement_status": "ESTIMATED" if estimate and not legacy_difference else
+            "NEEDS_REVIEW",
+        }
+
+    def _account_view(
+        self, market: str, ledger: dict, now: datetime, *, existing_count: int | None = None,
+    ) -> dict:
         today = now.astimezone(ZoneInfo(TIMEZONES[market])).date().isoformat()
+        events = ledger.get("events", [])
+        amendments = {entry["event_id"]: entry for entry in ledger.get("settlements", [])}
         records = [
-            dict(event, listing_id=event.get(
-                "listing_id", legacy_listing_id(market, event["symbol"])
-            ))
+            dict(self._settlement_record(market, event, amendments),
+                 listing_id=event.get("listing_id", legacy_listing_id(market, event["symbol"])),
+                 )
             if "symbol" in event else event for event in events
         ]
-        result = account_snapshot(records, today)
+        result = account_snapshot(
+            records, today, intraday=True,
+            existing_count=len(records) if existing_count is None else existing_count,
+        )
         snapshot = self._load(market, "daily", _SNAPSHOT_BYTES)
-        for holding in result["positions"]:
+        for index, holding in enumerate(result["positions"]):
             symbol = holding["symbol"]
             listing_id = holding["listing_id"]
             row, active = self._lookup(market, symbol, listing_id)
@@ -502,14 +713,86 @@ class ForeignMarkets:
                     {"symbol": symbol, "name": symbol, "listing_id": listing_id,
                      "currency": MARKET_META[market]["currency"]},
                 )
-            rows = self._history(market, row, snapshot).get("bars", [])
+            history = self._history(market, row, snapshot)
+            rows = history.get("bars", [])
             holding.update(public_security(row), active=active, bar=rows[-1] if rows else None)
-        return {**result, "today": today, "history": events[-20:][::-1]}
+            risk = (
+                self.disclosures.request(market, row) if active and index < 5
+                else self.disclosures.read(market, listing_id)
+            )
+            holding["risk_level"] = risk["level"]
+            source = history.get("source", MARKET_META[market]["source"])
+            _, cutoff, next_day, schedule = market_session(
+                market, now, vendor_day_bar=source == ALPACA_SOURCE,
+            )
+            sessions = [day.date().isoformat() for day in schedule.loc[:str(cutoff)].index[-61:]]
+            holding["price_guidance"] = daily_price_reference(
+                market, {**MARKET_META[market], **row}, rows, sessions,
+                source=source, next_day=str(next_day), active=active,
+            )
+            holding["expected"] = str(cutoff)
+        review = [
+            {"id": original["id"], "symbol": original["symbol"], "date": original["date"],
+             "original": original.get("settles_on"), "estimate": updated["settlement_estimate"]}
+            for original, updated in zip(events, records, strict=True)
+            if original["action"] == "sell" and original["id"] not in amendments
+            and (updated["settles_on"] is None or original["settles_on"] != updated["settles_on"])
+        ]
+        return {**result, "today": today, "history": records[-20:][::-1],
+                "settlement_review": review[-100:][::-1],
+                "settlement_review_count": len(review)}
+
+    def revise_settlement(self, market: str, data: dict, *, commit: bool) -> dict:
+        keys = {"event_id", "date"}
+        if not isinstance(data, dict) or set(data) != (keys | ({"token"} if commit else set())):
+            raise ValueError("交收复核请求格式无效")
+        if not all(isinstance(value, str) for value in data.values()):
+            raise ValueError("交收复核值无效")
+        now = datetime.now(timezone.utc)
+        today = now.astimezone(ZoneInfo(TIMEZONES[market])).date()
+        with self.locks[market]:
+            ledger = self._load(market, "ledger", _LEDGER_BYTES)
+            event = next((row for row in ledger.get("events", [])
+                          if row["id"] == data["event_id"] and row["action"] == "sell"), None)
+            if not event:
+                raise ValueError("找不到对应的卖出记录")
+            if data["date"]:
+                confirmed = date.fromisoformat(data["date"])
+                if not event["date"] < confirmed.isoformat() <= today.isoformat():
+                    raise ValueError("实际交收日须晚于成交日且不晚于市场当地今天")
+                settlement = confirmed.isoformat()
+                mode = "CONFIRMED"
+            else:
+                settlement = equity_settlement_date(market, date.fromisoformat(event["date"]))
+                if settlement is None:
+                    raise ValueError("该日期无可用交收估算，请填写券商确认日期")
+                mode = "ESTIMATED"
+            anchor = json.dumps([market, ledger, data["event_id"], settlement, mode],
+                                sort_keys=True, ensure_ascii=False).encode("utf-8")
+            token = hmac.new(self.settlement_token_key, anchor, hashlib.sha256).hexdigest()
+            updated = {**ledger, "settlements": [*ledger.get("settlements", []), {
+                "event_id": event["id"], "date": settlement, "mode": mode,
+                "recorded_at": now.isoformat(),
+            }]}
+            before = self._account_view(market, ledger, now)
+            after = self._account_view(market, updated, now)
+            preview = {
+                "token": token, "original": event["settles_on"], "settles_on": settlement,
+                "settlement_status": mode, "before_cash": before["cash"], "cash": after["cash"],
+                "before_pending": before["pending"], "pending": after["pending"],
+            }
+            if not commit:
+                return preview
+            if not hmac.compare_digest(token, data["token"]):
+                raise ValueError("交收复核已失效，请重新预览")
+            self._save(market, "ledger", updated, _LEDGER_BYTES)
+            return after
 
     def record(self, market: str, data: dict, *, commit: bool) -> dict:
         now = datetime.now(timezone.utc)
         with self.locks[market]:
-            events = self._load(market, "ledger", _LEDGER_BYTES).get("events", [])
+            ledger = self._load(market, "ledger", _LEDGER_BYTES)
+            events = ledger.get("events", [])
             symbol = data.get("symbol", "") if isinstance(data, dict) else ""
             if not isinstance(symbol, str):
                 raise ValueError("股票代码无效")
@@ -528,16 +811,17 @@ class ForeignMarkets:
             existing = next((record for record in events if record["id"] == event["id"]), None)
             if existing is not None:
                 saved_id = existing.get("listing_id", legacy_listing_id(market, symbol))
-                if any(existing.get(key) != value for key, value in event.items()) or (
+                if any(existing.get(key) != value for key, value in event.items()
+                       if key not in {"settles_on", "settlement_status"}) or (
                     row and saved_id != row["listing_id"]
                 ):
                     raise ValueError("该记录编号已用于另一笔交易")
             if "symbol" in event:
                 event.update(listing_id=row["listing_id"], security=public_security(row))
-            updated = events if existing else [*events, event]
-            result = self._account_view(market, updated, now)
+            updated = {**ledger, "events": events if existing else [*events, event]}
+            result = self._account_view(market, updated, now, existing_count=len(events))
             if commit and existing is None:
-                self._save(market, "ledger", {"events": updated}, _LEDGER_BYTES)
+                self._save(market, "ledger", updated, _LEDGER_BYTES)
             if event["action"] != "deposit":
                 snapshot = self._load(market, "daily", _SNAPSHOT_BYTES)
                 rules = self._security_rules(market, row, snapshot)
@@ -573,24 +857,32 @@ class ForeignMarkets:
     def quotes(self, market: str) -> dict:
         source = "Alpaca IEX 单交易所成交" if market == "US" else "新浪财经港股快照"
         with self.locks[market]:
-            favorites = tuple(
-                item["symbol"] for item in self._favorites(market)
+            identities = tuple(
+                (item["symbol"], item["listing_id"]) for item in self._favorites(market)
                 if self._lookup(market, item["symbol"], item["listing_id"])[1]
             )
-        empty = {"source": source, "quotes": {}}
-        if not favorites or not self.allow_network:
-            return empty
+        favorites = tuple(symbol for symbol, _ in identities)
+        empty = {"source": source, "quotes": {}, "requested": len(favorites),
+                 "fresh_count": 0, "maximum_age_seconds": 90,
+                 "coverage": "IEX 单交易所" if market == "US" else "公开快照"}
+        if not self.allow_network:
+            return {**empty, "status": "OFFLINE"}
+        if not favorites:
+            return {**empty, "status": "NO_SYMBOLS"}
         with self.quote_locks[market]:
             now = datetime.now(timezone.utc)
             status, _, _, _ = market_session(market, now)
             if status != "常规交易时段":
-                return {**empty, "notice_zh": status + "，显示最近日线收盘"}
+                return {**empty, "status": "MARKET_CLOSED",
+                        "notice_zh": status + "，显示最近日线收盘"}
             cached = self.quote_cache.get(market)
-            if cached and cached[1] == favorites and (now - cached[0]).total_seconds() < 15:
-                return cached[2]
+            if cached and cached[1] == identities and (now - cached[0]).total_seconds() < 15:
+                return self._age_quotes(cached[2], now)
             credentials = alpaca_credentials(self.root) if market == "US" else {}
             if market == "US" and not credentials:
-                return {**empty, "notice_zh": "配置 Alpaca Basic 密钥后可查看 IEX 单交易所成交"}
+                return {**empty, "status": "NOT_CONFIGURED",
+                        "notice_zh": "配置 Alpaca Basic 密钥后可查看 IEX 单交易所成交"}
+            started = monotonic()
             try:
                 ticks = {}
                 for start in range(0, len(favorites), 30):
@@ -601,7 +893,7 @@ class ForeignMarkets:
                     except ForeignDataError:
                         if len(favorites) <= 30:
                             raise
-                result = {**empty, "quotes": {}}
+                result = {**empty, "quotes": {}, "status": "OK"}
                 received = datetime.now(timezone.utc)
                 for symbol in favorites:
                     tick = ticks.get(symbol)
@@ -615,44 +907,91 @@ class ForeignMarkets:
                             "price": float(value), "timestamp": event.isoformat(),
                             "fresh": age <= 90,
                         }
+                result["fresh_count"] = sum(quote["fresh"] for quote in result["quotes"].values())
             except ForeignDataError as error:
-                result = {**empty, "notice_zh": str(error)}
+                result = {**empty, "status": "PROVIDER_ERROR", "notice_zh": str(error)}
             except (ValueError, KeyError, TypeError):
-                result = {**empty, "notice_zh": "盘中快照字段无效"}
-            self.quote_cache[market] = (now, favorites, result)
+                result = {**empty, "status": "INVALID_DATA", "notice_zh": "盘中快照字段无效"}
+            result["request_elapsed_ms"] = round((monotonic() - started) * 1000)
+            result = self._age_quotes(result, datetime.now(timezone.utc))
+            self.quote_cache[market] = (now, identities, result)
             return result
+
+    @staticmethod
+    def _age_quotes(result: dict, now: datetime) -> dict:
+        maximum = result["maximum_age_seconds"]
+        ages = {symbol: (now - datetime.fromisoformat(quote["timestamp"])).total_seconds()
+                for symbol, quote in result["quotes"].items()}
+        quotes = {
+            symbol: {**quote, "fresh": -3 <= ages[symbol] <= maximum}
+            for symbol, quote in result["quotes"].items()
+        }
+        fresh = sum(row["fresh"] for row in quotes.values())
+        status = result["status"]
+        if status in {"OK", "DEGRADED"}:
+            status = "OK" if fresh * 100 >= result["requested"] * 95 else "DEGRADED"
+        return {**result, "quotes": quotes, "fresh_count": fresh, "status": status,
+                "oldest_fresh_seconds": max(
+                    (round(ages[symbol], 2) for symbol, row in quotes.items() if row["fresh"]),
+                    default=None,
+                )}
+
+    def cached_quote(self, market: str, symbol: str, listing_id: str) -> dict | None:
+        cached = self.quote_cache.get(market)
+        if not cached or (symbol, listing_id) not in cached[1]:
+            return None
+        now = datetime.now(timezone.utc)
+        session, _, _, _ = market_session(market, now)
+        if session != "常规交易时段":
+            return None
+        quote = self._age_quotes(cached[2], now)["quotes"].get(symbol)
+        if quote and quote["fresh"]:
+            return {**quote, "source": cached[2]["source"], "coverage": cached[2]["coverage"]}
+        return None
 
     def refresh(self, market: str) -> None:
         if not self.allow_network:
             raise ValueError("当前工作台以离线模式运行")
-        credentials = alpaca_credentials(self.root) if market == "US" else {}
+        self.daily_workflows[market].retry_after_review()
+        self.daily_workflows[market].start()
+
+    def _target_session(self, market: str, now: datetime) -> date:
+        preferred = market == "US" and bool(alpaca_credentials(self.root))
+        return market_session(market, now, vendor_day_bar=preferred)[1]
+
+    def _daily_complete(self, market: str, day: date) -> bool:
         with self.locks[market]:
-            if market in self.running:
-                return
-            self.running.add(market)
-            self.failures.pop(market, None)
-            threading.Thread(
-                target=self._refresh, args=(market, credentials), daemon=True,
-                name=f"foreign-daily-{market}",
-            ).start()
+            snapshot = self._load(market, "daily", _SNAPSHOT_BYTES)
+            return self._batch_coverage(market, snapshot, day)["eligible"] * 5 >= (
+                len(UNIVERSES[market]) * 4
+            )
 
-    def _refresh(self, market: str, credentials: dict) -> None:
+    def _batch_coverage(self, market: str, snapshot: dict, day: date) -> dict:
+        _, _, _, schedule = market_session(market, datetime.now(timezone.utc))
+        dates = [stamp.date().isoformat() for stamp in schedule.loc[:str(day)].index[-61:]]
+        _, active = self._market_sample(market)
+        eligible = _ranking(snapshot.get("bars", {}), active, dates, "")
+        return {
+            "eligible": len(eligible), "sample_size": len(UNIVERSES[market]),
+            "symbol_errors": snapshot.get("symbol_errors", {}),
+        }
+
+    def _refresh(self, market: str, day: date) -> EODRefreshResult:
+        credentials = alpaca_credentials(self.root) if market == "US" else {}
         try:
-            self._download(market, credentials)
+            coverage = self._download(market, credentials, day)
         except ForeignDataError as exc:
-            with self.locks[market]:
-                self.failures[market] = str(exc)
-        except Exception:
-            with self.locks[market]:
-                self.failures[market] = "日线刷新失败，请检查行情源或本地缓存"
-        finally:
-            with self.locks[market]:
-                self.running.discard(market)
+            return EODRefreshResult(False, "PROVIDER_ERROR", str(exc))
+        if coverage["eligible"] * 5 < coverage["sample_size"] * 4:
+            return EODRefreshResult(False, "STALE_DATA", "目标交易日覆盖率不足 80%", coverage)
+        if not self.stop.is_set():
+            self._validation_tick(market, datetime.now(timezone.utc))
+        return EODRefreshResult(True, "FRESH", f"日线已更新至 {day}", coverage)
 
-    def _download(self, market: str, credentials: dict) -> None:
+    def _download(self, market: str, credentials: dict, cutoff: date) -> dict:
         now = datetime.now(timezone.utc)
         source = ALPACA_SOURCE if credentials else MARKET_META[market]["source"]
-        _, cutoff, _, schedule = market_session(market, now, vendor_day_bar=source == ALPACA_SOURCE)
+        _, _, _, schedule = market_session(market, now, vendor_day_bar=source == ALPACA_SOURCE)
         start = cutoff - timedelta(days=370)
         allowed = {day.date().isoformat() for day in schedule.loc[str(start):str(cutoff)].index}
         with self.locks[market]:
@@ -708,16 +1047,23 @@ class ForeignMarkets:
                 pass  # The quotes remain usable and an older metadata timestamp remains visible.
         with self.locks[market]:
             if self.stop.is_set():
-                return
+                raise ForeignDataError("刷新已停止")
             previous = self._load(market, "daily", _SNAPSHOT_BYTES)
             if previous.get("source", MARKET_META[market]["source"]) == source:
-                for symbol, rows in previous.get("bars", {}).items():
+                for symbol, prior in previous.get("bars", {}).items():
+                    rows = [row for row in prior if row["date"] <= str(cutoff)]
                     if rows and (symbol not in bars or rows[-1]["date"] > bars[symbol][-1]["date"]):
                         bars[symbol] = rows
             as_of = max(rows[-1]["date"] for rows in bars.values())
-            self._save(market, "daily", {
+            snapshot = {
                 "as_of": as_of, "updated_at": now.isoformat(), "bars": bars,
                 "symbol_errors": errors,
                 "source": source,
                 "exchange_metadata": exchange_metadata or previous.get("exchange_metadata", {}),
-            }, _SNAPSHOT_BYTES)
+            }
+            coverage = self._batch_coverage(market, snapshot, cutoff)
+            if as_of == cutoff.isoformat() and coverage["eligible"] * 5 >= (
+                coverage["sample_size"] * 4
+            ):
+                self._save(market, "daily", snapshot, _SNAPSHOT_BYTES)
+            return coverage
