@@ -20,6 +20,7 @@ from a_share_quant.contracts.realtime import (
     MarketSnapshot,
     ProviderHealth,
     ProviderMetadata,
+    RealTimeQuote,
 )
 from a_share_quant.data.normalization import normalize_symbol
 from a_share_quant.data.realtime.normalization import (
@@ -39,6 +40,9 @@ class AKShareRealTimeProvider:
         timeout_seconds: float = 20.0,
         market_snapshot_timeout_seconds: float = 30.0,
         priority_timeout_seconds: float = 8.0,
+        priority_batch_fetcher: Callable[
+            [tuple[str, ...], float], tuple[RealTimeQuote, ...]
+        ] | None = None,
         retry_count: int = 3,
         delay_seconds: float = 0.5,
         full_market_min_interval_seconds: float = 60.0,
@@ -54,6 +58,7 @@ class AKShareRealTimeProvider:
             float(market_snapshot_timeout_seconds),
         )
         self.priority_timeout_seconds = max(0.1, float(priority_timeout_seconds))
+        self._priority_batch_fetcher = priority_batch_fetcher
         self.retry_count = max(0, int(retry_count))
         self.delay_seconds = max(0.0, float(delay_seconds))
         self.full_market_min_interval_seconds = float(full_market_min_interval_seconds)
@@ -288,7 +293,12 @@ class AKShareRealTimeProvider:
         is skipped so one bad response cannot block the other priority rows.
         """
 
-        requested = {normalize_symbol(symbol) for symbol in symbols}
+        ordered = tuple(dict.fromkeys(normalize_symbol(symbol) for symbol in symbols))
+        if not ordered:
+            return ()
+        deadline = self._monotonic_clock() + self.priority_timeout_seconds
+        requested = set(ordered)
+        now = self._wall_clock()
         cache_is_current = (
             self._last_snapshot is not None
             and self._last_snapshot_started_at is not None
@@ -297,38 +307,63 @@ class AKShareRealTimeProvider:
         )
         if cache_is_current:
             cached = tuple(
-                quote for quote in self._last_snapshot.quotes if quote.symbol in requested
+                quote for quote in self._last_snapshot.quotes
+                if quote.symbol in requested and self._is_fresh_priority(quote, now)
             )
             if {quote.symbol for quote in cached} == requested:
                 return cached
+
+        batched: tuple[RealTimeQuote, ...] = ()
+        if self._priority_batch_fetcher is not None:
+            self.transport_policy.require_provider_transport()
+            try:
+                raw_batch = self._priority_batch_fetcher(
+                    ordered, self.priority_timeout_seconds,
+                )
+                received = self._wall_clock()
+                batched = tuple(
+                    quote for quote in raw_batch
+                    if quote.symbol in requested and self._is_fresh_priority(quote, received)
+                )
+            except (OSError, ValueError):
+                pass
+            if batched:
+                # Keep the provider/time provenance for partial results too. Missing
+                # quotes remain visible in coverage rather than stretching the batch.
+                return batched
         if getattr(self._client(), "stock_bid_ask_em", None) is None:
             raise ProviderRequestError("AKShare single-stock quote endpoint unavailable")
-        received = datetime.now(timezone.utc)
         quotes = []
-        failures = 0
-        for symbol in symbols:
-            normalized = normalize_symbol(symbol)
+        for symbol in ordered:
+            remaining = deadline - self._monotonic_clock()
+            if remaining < 0.1:
+                break
+            received = self._wall_clock()
             try:
                 raw = self._call(
                     "stock_bid_ask_em",
-                    symbol=normalized,
-                    timeout_seconds=self.priority_timeout_seconds,
+                    symbol=symbol,
+                    timeout_seconds=remaining,
                     retry_count=0,
                     retry_on_timeout=False,
                 )
-                frame = _single_stock_quote_frame(raw, symbol=normalized)
+                frame = _single_stock_quote_frame(raw, symbol=symbol)
                 quotes.extend(
-                    normalize_realtime_quotes(
-                        frame,
-                        source=self.name,
-                        received_at=received,
-                    )
+                    normalize_realtime_quotes(frame, source=self.name, received_at=received)
                 )
             except ProviderRequestError:
-                failures += 1
-        if not quotes and symbols:
+                continue
+        if not quotes:
             raise ProviderRequestError("AKShare single-stock quote requests failed")
         return tuple(quotes)
+
+    @staticmethod
+    def _is_fresh_priority(quote: RealTimeQuote, now: datetime) -> bool:
+        return (
+            quote.quality_flag is DataQualityStatus.GOOD and not quote.is_stale
+            and quote.last is not None
+            and 0 <= (now - quote.timestamp_exchange).total_seconds() <= 60
+        )
 
     def get_index_snapshot(self, symbols: list[str] | tuple[str, ...]) -> tuple:
         requested = {normalize_symbol(symbol) for symbol in symbols}

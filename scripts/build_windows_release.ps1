@@ -72,6 +72,7 @@ function New-PayloadStage {
     $metadata = [ordered]@{
         version = $Version
         channel = $Channel.ToLowerInvariant()
+        release_channel = $sourceMetadata.channel
         product_name = $sourceMetadata.product_name
         distribution = 'windows-x64'
         git_commit = $revision.Trim()

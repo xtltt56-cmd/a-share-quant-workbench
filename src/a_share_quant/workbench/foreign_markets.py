@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from a_share_quant import __version__
 from a_share_quant.account.foreign_ledger import (
     account_snapshot,
     estimated_hk_levies,
@@ -36,7 +37,7 @@ from a_share_quant.data.providers.foreign_daily import (
 from a_share_quant.market.foreign_sessions import TIMEZONES, market_session
 from a_share_quant.market.foreign_settlement import equity_settlement_date
 from a_share_quant.runtime.eod_coordinator import EODCoordinator, EODRefreshResult
-from a_share_quant.storage.atomic_json import read_checked_json, write_checked_json
+from a_share_quant.storage.atomic_json import canonical_bytes, read_checked_json, write_checked_json
 from a_share_quant.storage.project_storage import ProjectStoragePolicy
 from a_share_quant.workbench.foreign_catalog import (
     fetch_catalog,
@@ -862,7 +863,9 @@ class ForeignMarkets:
                 if self._lookup(market, item["symbol"], item["listing_id"])[1]
             )
         favorites = tuple(symbol for symbol, _ in identities)
+        cohort = hashlib.sha256(canonical_bytes(sorted(identities))).hexdigest()
         empty = {"source": source, "quotes": {}, "requested": len(favorites),
+                 "runtime_version": __version__, "priority_cohort": cohort,
                  "fresh_count": 0, "maximum_age_seconds": 90,
                  "coverage": "IEX 单交易所" if market == "US" else "公开快照"}
         if not self.allow_network:

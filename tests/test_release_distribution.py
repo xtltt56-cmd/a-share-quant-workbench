@@ -5,11 +5,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 import tomllib
+
+from scripts.measure_realtime_acceptance import run_profile
+from scripts.workbench_code_fingerprint import code_fingerprint
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,7 +23,7 @@ def test_release_metadata_matches_project_version() -> None:
     metadata = json.loads((ROOT / "VERSION.json").read_text(encoding="utf-8"))
 
     assert project["project"]["version"] == metadata["version"]
-    assert metadata["channel"] == "preview"
+    assert metadata["channel"] in {"preview", "stable"}
     assert metadata["product_name"] == "股票量化研究工作台"
 
 
@@ -87,7 +91,9 @@ def test_release_workflow_publishes_only_versioned_tags_after_tests() -> None:
         encoding="utf-8"
     )
 
-    assert 'tags: ["v*"]' in workflow
+    assert 'tags: ["v*", "preview-*"]' in workflow
+    assert "'--prerelease', '--latest=false'" in workflow
+    assert 'scripts/verify_release_acceptance.py' in workflow
     assert "python.exe -m pytest -q" in workflow
     assert "build_windows_release.ps1" in workflow
     assert "gh release create" in workflow
@@ -153,3 +159,30 @@ def test_windows_entrypoint_selects_install_or_launch(tmp_path, runtime, expecte
         stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=True,
     )
     assert result.stdout.strip() == expected.encode("ascii")
+
+
+@pytest.mark.parametrize("hk_passed", [1254, 1253])
+def test_stable_release_requires_three_full_sessions_from_this_source(tmp_path, hk_passed):
+    version = json.loads((ROOT / "VERSION.json").read_text(encoding="utf-8"))["version"]
+    revision = code_fingerprint(ROOT)
+    reports = {}
+    for market, expected, passed in (("CN", 960, 912), ("HK", 1320, hk_passed)):
+        reports[market] = {
+            "market": market, "profile": run_profile(market, revision), "target_met": True,
+            "sessions": [{
+                "session": day, "expected": expected, "observed": expected, "passed": passed,
+                "runtime_versions": [version], "sources": ["TEST_FIXTURE"],
+                "priority_cohorts": ["fixture-cohort"], "target_met": True,
+                "legacy_unversioned": False,
+            } for day in ("2026-12-01", "2026-12-02", "2026-12-03")],
+        }
+    fixture = tmp_path / "release-evidence-test-only.json"
+    fixture.write_text(json.dumps(reports), encoding="utf-8")
+
+    completed = subprocess.run(
+        [sys.executable, "scripts/verify_release_acceptance.py",
+         "--evidence", str(fixture), "--version", version],
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+    )
+
+    assert (completed.returncode == 0) is (hk_passed == 1254), completed.stderr

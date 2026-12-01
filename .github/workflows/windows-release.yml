@@ -2,7 +2,7 @@ name: Windows release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "preview-*"]
   workflow_dispatch:
     inputs:
       version:
@@ -31,13 +31,25 @@ jobs:
       - name: Resolve and verify version
         id: version
         shell: pwsh
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
+          $metadata = Get-Content -LiteralPath 'VERSION.json' -Raw -Encoding UTF8 | ConvertFrom-Json
           $projectVersion = python -c "import pathlib,tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])"
-          $requestedVersion = if ('${{ github.event_name }}' -eq 'push') { '${{ github.ref_name }}'.TrimStart('v') } else { '${{ inputs.version }}' }
-          if ($requestedVersion -ne $projectVersion) {
-            throw "Version mismatch: requested=$requestedVersion pyproject=$projectVersion"
+          if ($LASTEXITCODE -ne 0 -or $projectVersion -ne $metadata.version -or $projectVersion -notmatch '^\d+\.\d+\.\d+$') {
+            throw 'Source metadata and pyproject version must match.'
+          }
+          if ($metadata.channel -notin @('preview', 'stable')) {
+            throw 'Unknown release channel.'
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $expectedTag = if ($metadata.channel -eq 'preview') { "preview-$projectVersion" } else { "v$projectVersion" }
+            if ($env:GITHUB_REF_NAME -cne $expectedTag) { throw "Expected tag $expectedTag." }
+          } elseif ($env:REQUESTED_VERSION -cne $projectVersion) {
+            throw 'Requested version does not match the source.'
           }
           "value=$projectVersion" >> $env:GITHUB_OUTPUT
+          "channel=$($metadata.channel)" >> $env:GITHUB_OUTPUT
 
       - name: Create project virtual environment
         run: python -m venv .venv
@@ -53,6 +65,14 @@ jobs:
           .\.venv\Scripts\python.exe -m ruff check .
           .\.venv\Scripts\python.exe -m pytest -q
 
+      - name: Verify stable acceptance evidence
+        if: github.event_name == 'push' && steps.version.outputs.channel == 'stable'
+        shell: pwsh
+        run: >-
+          .\.venv\Scripts\python.exe scripts/verify_release_acceptance.py
+          --evidence docs/release-acceptance.json
+          --version '${{ steps.version.outputs.value }}'
+
       - name: Verify three-market workbench in Chromium
         shell: pwsh
         run: |
@@ -60,20 +80,30 @@ jobs:
           .\.venv\Scripts\python.exe -m playwright install chromium
           .\.venv\Scripts\python.exe tests/browser_smoke.py
           .\.venv\Scripts\python.exe tests/browser_revision.py
+          .\.venv\Scripts\python.exe -m pytest -q tests/browser_foreign_markets.py
 
       - name: Build online and portable Windows packages
         shell: pwsh
         run: >-
           .\scripts\build_windows_release.ps1
           -Version '${{ steps.version.outputs.value }}'
-          -OutputDirectory '${{ github.workspace }}\release-artifacts'
+          -OutputDirectory '${{ runner.temp }}\qw-release'
           -Flavor Both
+
+      - name: Verify extracted Windows distributions
+        shell: pwsh
+        run: >-
+          .\.venv\Scripts\python.exe -X utf8 scripts/verify_windows_distribution.py
+          --directory '${{ runner.temp }}\qw-release'
+          --version '${{ steps.version.outputs.value }}'
+          --revision $env:GITHUB_SHA
+          --channel '${{ steps.version.outputs.channel }}'
 
       - name: Upload verified build artifacts
         uses: actions/upload-artifact@v6
         with:
           name: a-share-quant-workbench-${{ steps.version.outputs.value }}-windows-x64
-          path: release-artifacts/*
+          path: ${{ runner.temp }}/qw-release/*
           if-no-files-found: error
           retention-days: 30
 
@@ -82,11 +112,14 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          WORKBENCH_RELEASE_CHANNEL: ${{ steps.version.outputs.channel }}
         run: |
           $productName = (Get-Content -LiteralPath VERSION.json -Raw -Encoding UTF8 | ConvertFrom-Json).product_name
-          gh release create '${{ github.ref_name }}' release-artifacts/* `
-            --repo '${{ github.repository }}' `
+          $packages = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'qw-release') -File | ForEach-Object FullName)
+          $flags = if ($env:WORKBENCH_RELEASE_CHANNEL -eq 'preview') { @('--prerelease', '--latest=false') } else { @('--latest') }
+          $title = "$productName $env:GITHUB_REF_NAME"
+          gh release create $env:GITHUB_REF_NAME @packages @flags `
+            --repo $env:GITHUB_REPOSITORY `
             --verify-tag `
-            --title "$productName ${{ github.ref_name }} 公开预览版" `
-            --notes-file docs/RELEASE_NOTES_ZH.md `
-            --latest
+            --title $title `
+            --notes-file docs/RELEASE_NOTES_ZH.md
