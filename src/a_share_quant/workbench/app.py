@@ -465,7 +465,9 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/foreign/validation":
                 result = service.validation(market)
             elif path == "/api/foreign/search":
-                result = service.search(market, query.get("q", [""])[0])
+                result = service.search(
+                    market, query.get("q", [""])[0], page=int(query.get("page", ["1"])[0]),
+                )
             elif path == "/api/foreign/disclosures":
                 result = service.announcement_check(
                     market, query.get("symbol", [""])[0], query.get("listing_id", [""])[0],

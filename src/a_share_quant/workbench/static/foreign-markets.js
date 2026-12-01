@@ -10,6 +10,9 @@
   const favoriteButton = $("foreign-stock-favorite");
   const stockRefresh = $("foreign-stock-refresh");
   const catalogRefresh = $("refresh-security-catalog");
+  const searchPager = $("foreign-search-pagination");
+  const searchPrevious = $("foreign-search-previous");
+  const searchNext = $("foreign-search-next");
   const refreshButton = $("refresh");
   refreshButton.lastChild.textContent = "刷新日选";
   const marketName = $("market-switch").selectedOptions[0].textContent.slice(0, -2);
@@ -467,12 +470,17 @@
 
   function renderSearch() {
     if (!searchData) return;
-    const {rows, matches, size, running, as_of:asOf, complete_catalog:complete, error} = searchData;
+    const {rows, matches, size, running, as_of:asOf, complete_catalog:complete, error,
+      page:resultPage, page_count:pageCount} = searchData;
+    searchPager.hidden = pageCount <= 1;
+    $("foreign-search-page").textContent = resultPage + " / " + pageCount;
+    searchPrevious.disabled = resultPage <= 1;
+    searchNext.disabled = resultPage >= pageCount;
     catalogRefresh.hidden = !searchData.network;
     catalogRefresh.disabled = running;
     const scope = complete ? "名录 " + size + " 只 · " + asOf : "暂可查询研究样本";
     $("security-search-status").textContent = [scope,
-      searchInput.value.trim() ? "匹配 " + matches + " 只" + (matches > 30 ? " · 显示前 30 条" : "") : "",
+      searchInput.value.trim() ? "匹配 " + matches + " 只" : "",
       running ? "正在更新名录" : error].filter(Boolean).join(" · ");
     $("security-results").innerHTML = rows.length
       ? table(["股票", chooseLedgerStock ? "登记" : "自选"], rows.map(x => {
@@ -488,13 +496,14 @@
                                         : "输入股票代码或名称");
   }
 
-  function searchResults(delay = 150) {
+  function searchResults(delay = 150, resultPage = searchData?.page || 1) {
     const query = searchInput.value.trim();
     const version = ++searchVersion;
     clearTimeout(searchTimer);
     searchTimer = setTimeout(async () => {
       try {
-        const result = await api(endpoint("search") + "&q=" + encodeURIComponent(query));
+        const params = new URLSearchParams({q:query, page:String(resultPage)});
+        const result = await api(endpoint("search") + "&" + params.toString());
         if (!search.open || version !== searchVersion) return;
         searchData = result;
         renderSearch();
@@ -512,6 +521,7 @@
     searchData = undefined;
     $("security-search-status").textContent = "正在读取证券名录";
     $("security-results").innerHTML = "";
+    searchPager.hidden = true;
     search.showModal();
     searchInput.focus();
     searchResults(0);
@@ -689,8 +699,11 @@
   searchInput.oninput = () => {
     searchData = undefined;
     $("security-results").innerHTML = "";
+    searchPager.hidden = true;
     searchResults();
   };
+  searchPrevious.onclick = () => searchResults(0, Math.max(1, searchData.page - 1));
+  searchNext.onclick = () => searchResults(0, searchData.page + 1);
   search.addEventListener("close", () => {
     searchVersion++;
     clearTimeout(searchTimer);

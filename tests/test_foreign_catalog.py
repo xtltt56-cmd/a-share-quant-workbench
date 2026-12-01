@@ -32,6 +32,23 @@ def _catalog(service, market, raw, as_of="2026-11-23"):
     return rows
 
 
+def test_search_paginates_stably_with_existing_default_limit(tmp_path):
+    service = ForeignMarkets(tmp_path, allow_network=False)
+    _catalog(service, "HK", {
+        f"{i:05d}": _row(f"{i:05d}", f"Sample Software {i}")
+        for i in range(150, 185)
+    })
+
+    first = service.search("HK", "Sample Software")
+    second = service.search("HK", "Sample Software", page=2)
+    assert (first["page"], first["page_count"], first["matches"]) == (1, 2, 35)
+    assert len(first["rows"]) == 30 and len(second["rows"]) == 5
+    assert first["rows"][-1]["symbol"] < second["rows"][0]["symbol"]
+    assert service.search("HK", "Sample Software", page=99) == second
+    with pytest.raises(ValueError, match="页码"):
+        service.search("HK", "Sample Software", page=0)
+
+
 def test_search_favorites_and_ledger_survive_a_reused_code(tmp_path):
     service = ForeignMarkets(tmp_path, allow_network=False)
     raw = {

@@ -151,6 +151,11 @@
   <label class="search"><span data-icon="search"></span><input id="security-query" type="search" maxlength="80" placeholder="输入股票代码或简称" aria-label="股票代码或简称" autofocus></label>
   <div class="toolbar"><p id="security-search-status" class="muted" role="status"></p><button id="refresh-security-catalog" type="button" hidden>更新名录</button></div>
   <div id="security-results"></div>
+  <div id="foreign-search-pagination" class="toolbar" hidden>
+    <button type="button" id="foreign-search-previous">上一页</button>
+    <span id="foreign-search-page" class="muted" aria-live="polite"></span>
+    <button type="button" id="foreign-search-next">下一页</button>
+  </div>
 </dialog>
 
 <dialog id="foreign-stock-dialog" aria-labelledby="foreign-stock-title">

@@ -320,16 +320,23 @@ class ForeignMarkets:
             with self.locks[market]:
                 self.catalog_running.discard(market)
 
-    def search(self, market: str, query: str) -> dict:
+    def search(self, market: str, query: str, *, page: int = 1) -> dict:
         if len(query) > 80:
             raise ValueError("搜索词过长")
+        if type(page) is not int or page < 1:
+            raise ValueError("搜索页码须为正整数")
         self.refresh_catalog(market)
         with self.locks[market]:
             catalog = self._catalog(market)
             rows = self._current_listings(market)
             matches = rank_matches(market, rows, query)
+            page_size = 30
+            page_count = max(1, (len(matches) + page_size - 1) // page_size)
+            page = min(page, page_count)
+            start = (page - 1) * page_size
             return {
-                "rows": [public_security(row) for row in matches[:30]], "matches": len(matches),
+                "rows": [public_security(row) for row in matches[start:start + page_size]],
+                "matches": len(matches), "page": page, "page_count": page_count,
                 "size": len(rows), "complete_catalog": bool(catalog), "as_of": catalog.get("as_of"),
                 "running": market in self.catalog_running, "error": self.catalog_errors.get(market),
                 "network": self.allow_network,
