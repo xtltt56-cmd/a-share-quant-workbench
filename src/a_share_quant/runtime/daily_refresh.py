@@ -77,6 +77,10 @@ def refresh_daily_data_if_due(
         paths = tuple(sorted(set(paths) | {
             daily_dir / f"{symbol}.parquet" for symbol in (*required, *index_symbols)
         }))
+    elif probe_target:
+        paths = tuple(sorted(set(paths) | {
+            daily_dir / f"{symbol}.parquet" for symbol in index_symbols
+        }))
     profiles = tuple(_daily_file_profile(path) for path in paths)
     valid_profiles = tuple(profile for profile in profiles if profile is not None)
     required_version = getattr(provider, "daily_data_version", None)
