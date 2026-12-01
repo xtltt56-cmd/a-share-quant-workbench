@@ -47,6 +47,15 @@ def test_daily_candidates_require_real_history_and_return_ranked_signals() -> No
     assert [signal.rank for signal in signals] == [1, 2, 3, 4, 5]
     assert all(signal.reference_price and signal.invalidation_price for signal in signals)
     assert all("60日均线" in signal.reasons[0] for signal in signals)
+    for candidate in signals:
+        evidence = candidate.score_explanation
+        assert evidence is not None
+        assert evidence.population >= len(signals)
+        assert sum(f.contribution for f in evidence.factors) == pytest.approx(
+            candidate.normalized_score
+        )
+        valuation = next(f for f in evidence.factors if f.name == "valuation")
+        assert valuation.raw is None and valuation.score is None and valuation.contribution == 0
 
 
 def test_daily_candidates_reject_fixture_or_insufficient_cross_section() -> None:

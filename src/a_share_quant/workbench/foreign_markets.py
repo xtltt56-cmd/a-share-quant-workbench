@@ -37,6 +37,7 @@ from a_share_quant.data.providers.foreign_daily import (
 from a_share_quant.market.foreign_sessions import TIMEZONES, market_session
 from a_share_quant.market.foreign_settlement import equity_settlement_date
 from a_share_quant.runtime.eod_coordinator import EODCoordinator, EODRefreshResult
+from a_share_quant.signals.score_explanation import build_explanation
 from a_share_quant.storage.atomic_json import canonical_bytes, read_checked_json, write_checked_json
 from a_share_quant.storage.project_storage import ProjectStoragePolicy
 from a_share_quant.workbench.foreign_catalog import (
@@ -148,10 +149,22 @@ def _ranking(snapshot: dict, pool: dict, recent_dates: list[str], next_session: 
         }
     if not features:
         return []
-    samples = pd.DataFrame.from_dict(features, orient="index")
-    scores = samples.rank(pct=True).mul([0.45, 0.35, 0.20]).sum(axis=1) * 100
+    weights = {"ret20": 0.45, "ret60": 0.35, "volatility20": 0.20}
+    samples = pd.DataFrame.from_dict(features, orient="index", columns=list(weights))
+    percentiles = samples.rank(pct=True)
+    scores = percentiles.mul(list(weights.values())).sum(axis=1) * 100
     ordered = sorted(features, key=lambda symbol: (-scores[symbol], symbol))
-    return [dict(details[symbol], score=round(scores[symbol], 2)) for symbol in ordered]
+    result = []
+    for index, symbol in enumerate(ordered, start=1):
+        detail = details[symbol]
+        explanation = build_explanation(
+            MODEL_VERSION, len(ordered), index,
+            {factor: detail[factor] for factor in weights},
+            (percentiles.loc[symbol] * 100).to_dict(), weights,
+        )
+        result.append(dict(detail, score=round(scores[symbol], 2),
+                           score_explanation=explanation.to_dict()))
+    return result
 
 
 class ForeignMarkets:

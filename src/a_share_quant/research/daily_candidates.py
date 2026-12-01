@@ -22,6 +22,7 @@ from a_share_quant.features.rule_factors import RuleFactorEngine
 from a_share_quant.features.universe import HistoricalUniverse
 from a_share_quant.market.trading_calendar import AShareTradingCalendar
 from a_share_quant.signals.realtime import OfficialModelSignal
+from a_share_quant.signals.score_explanation import build_explanation
 from a_share_quant.storage.market_store import published_parquet_files
 
 DEFAULT_STRATEGY_VERSION = "initial-free-data-v1"
@@ -203,6 +204,12 @@ def generate_official_signals(
                 average_amount=float(row.amount20),
                 invalidation_price=round(float(row.close) * 0.93, 4),
                 model_bundle_digest=bundle_digest,
+                score_explanation=build_explanation(
+                    scorer.snapshot_metadata["factor_engine"], len(scored), row.full_rank,
+                    {factor: getattr(row, factor, None) for factor in scorer.config.weights},
+                    {factor: getattr(row, f"factor_{factor}") for factor in scorer.config.weights},
+                    scorer.config.weights,
+                ),
             )
         )
     return tuple(result)

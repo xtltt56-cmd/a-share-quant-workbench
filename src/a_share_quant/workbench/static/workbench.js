@@ -106,7 +106,7 @@ function dailyPoolCaption(){
   return "本机日线池 "+total+" 只，输入达标 "+(counts.FRESH||0)+" 只"
     +(excluded.length?"，"+excluded.join("、"):"");
 }
-function renderDaily(){const query=$("daily-search").value.trim().toLowerCase();let rows=[...(state.official_daily_candidates||[])].filter(x=>(String(x.name)+x.symbol).toLowerCase().includes(query)&&(!$("daily-plan").checked||(present(x.price_guidance?.entry_lower)&&present(x.price_guidance?.entry_upper))));if($("daily-sort").value==="symbol")rows.sort((a,b)=>a.symbol.localeCompare(b.symbol));else rows.sort((a,b)=>Number(b.normalized_score)-Number(a.normalized_score));$("daily-count").textContent=rows.length+" 只候选";$("daily-description").textContent=(state.daily_data_notice_zh||"本系统策略生成的日线候选")+" · 截止 "+(state.daily_data_cutoff||"暂无")+" · "+dailyPoolCaption();$("daily-table").innerHTML=table(["股票名称 / 代码","候选分数","参考买入区间","价格指导","公告风险","信号日期","操作"],rows.map(x=>[
+function renderDaily(){const query=$("daily-search").value.trim().toLowerCase();let rows=[...(state.official_daily_candidates||[])].filter(x=>(String(x.name)+x.symbol).toLowerCase().includes(query)&&(!$("daily-plan").checked||(present(x.price_guidance?.entry_lower)&&present(x.price_guidance?.entry_upper))));if($("daily-sort").value==="symbol")rows.sort((a,b)=>a.symbol.localeCompare(b.symbol));else rows.sort((a,b)=>Number(b.normalized_score)-Number(a.normalized_score));$("daily-count").textContent=rows.length+" 只候选";$("daily-description").textContent=(state.daily_data_notice_zh||"本系统策略生成的日线候选")+" · 截止 "+(state.daily_data_cutoff||"暂无")+" · "+dailyPoolCaption();$("daily-table").innerHTML=table(["股票名称 / 代码","样本内候选分数","参考买入区间","价格指导","公告风险","信号日期","操作"],rows.map(x=>[
   stockButton(x),
   '<div class="score-line"><strong>'+number(x.normalized_score)+'</strong><span class="score-meter"><i style="width:'+Math.max(0,Math.min(100,Number(x.normalized_score)||0))+'%"></i></span></div>',
   esc(range(x.price_guidance)),
@@ -264,12 +264,37 @@ function mergedStock(symbol){
     name:catalogName||monitor.name||daily.name||holding.name||imported.name||symbol,
     price_guidance:monitor.price_guidance||daily.price_guidance};
 }
+const factorNames = {
+  money_flow:"资金流", momentum:"动量", trend:"趋势", relative_strength:"相对强弱",
+  volume_turnover:"量能与换手", quality:"质量", valuation:"估值", volatility_risk:"波动风险",
+  ret20:"20日复权涨跌", ret60:"60日复权涨跌", volatility20:"20日波动",
+};
+function scoreExplanation(row, score) {
+  const evidence = row?.score_explanation;
+  if (!evidence) return '<p class="muted">该批次暂无因子明细。</p>';
+  const labels = ["因子", "原值", "配置权重", "标准分", "贡献分"];
+  const percentFactors = ["ret20", "ret60", "volatility20"];
+  const factors = evidence.factors.map(factor => {
+    const raw = present(factor.raw) && percentFactors.includes(factor.name)
+      ? number(factor.raw * 100, 4) + "%" : number(factor.raw, 5);
+    return [
+      esc(factorNames[factor.name] || factor.name), raw,
+      number(factor.weight * 100, 0) + "%", number(factor.score), number(factor.contribution, 4),
+    ];
+  });
+  return '<p class="muted">' + esc([
+    "样本内研究分数 " + number(score),
+    "样本排名 " + evidence.population_rank + "/" + evidence.population,
+    row.model_version || evidence.method,
+    row.data_cutoff || row.as_of,
+  ].filter(Boolean).join(" · ")) + '</p><div class="table-scroll">' + table(labels, factors) + '</div>';
+}
 function renderStock(){const x=mergedStock(activeStock),g=x.price_guidance||{},risk=x.event_risk||{},events=risk.events||[];$("stock-title").textContent=x.name+" · "+activeStock;$("stock-summary").innerHTML='<button class="watch-button" id="toggle-watch">'+(window.quantWatchlist?.has(activeStock,activeSecurity?.exchange)?"★ 已加入自选":"☆ 加入自选")+'</button>'+def("最新可用行情",number(x.current_price??x.last))+def("行情时间",time(x.quote_timestamp))+def("日选信号日期",x.signal_date||"不在本期日选")+def("数据质量",zh(x.data_quality))+def("公告风险",riskZh(risk.level||"NOT_CHECKED"))+def("公告检查时间",time(risk.checked_at));$("toggle-watch").onclick=()=>window.quantWatchlist?.toggle(activeStock,activeSecurity);
 const lo=Number(g.entry_lower),hi=Number(g.entry_upper),max=Number(g.maximum_acceptable_price),invalid=Number(g.invalidation_price);let track="";if([lo,hi,max,invalid].every(Number.isFinite)&&invalid>0&&invalid<lo&&lo<=hi&&hi<=max&&max>invalid){const span=max-invalid;const current=x.current_price??x.last;const validQuote=quoteUsable(x)&&planApplies(g);track='<div class="price-track" title="从失效价到最高可接受价；蓝色为参考买入区间"><span class="price-zone" style="left:'+((lo-invalid)/span*100)+'%;width:'+((hi-lo)/span*100)+'%"></span>'+(validQuote?'<span class="price-marker" title="当前有效行情 '+number(current)+'" style="left:'+Math.max(0,Math.min(100,(Number(current)-invalid)/span*100))+'%"></span>':'')+'</div>';}
 $("price-plan").innerHTML='<h3>价格指导</h3><p>'+planStatus(x)+'</p>'+track+'<div class="plan-values"><div><small>参考买入区间</small><strong>'+esc(range(g))+'</strong></div><div><small>最高可接受价</small><strong>'+number(g.maximum_acceptable_price)+'</strong></div><div><small>失效价</small><strong>'+number(g.invalidation_price)+'</strong></div></div>'+def("适用日期",g.valid_for||g.valid_for_date||g.calculation_date||"以已有计划记录为准")+def("说明",(g.reason_codes||[]).map(zh).join("；")||(!g.entry_lower?"尚未提供可靠价格计划":"供人工核对；仍需核验当前行情与计划有效性"));
 const current=x.current_price??x.last;
 $("price-plan").innerHTML+=def("当前相对区间",!quoteUsable(x)?"行情未通过实时核验，暂不判断":!planApplies(g)?"计划不在当前适用日或缺少日期，暂不判断":!present(g.entry_lower)||!present(g.entry_upper)?"缺少参考区间":Number(current)<lo?"低于参考区间":Number(current)>hi?"高于参考区间":"位于参考区间")+def("本页成功读取",time(lastRead));
-$("stock-reasons").innerHTML='<div class="quiet-note"><h3>候选依据</h3>'+((x.reasons||[]).length?(x.reasons||[]).map(s=>'<p>'+esc(s)+'</p>').join(""):'<p>暂无已记录的候选理由</p>')+'</div><div class="quiet-note"><h3>近期公告</h3>'+(events.length?events.map(e=>'<p><a href="'+esc(e.source_url)+'" target="_blank" rel="noopener noreferrer">'+esc(e.title)+'</a> <small>'+time(e.announced_at)+' · '+esc(zh(e.level))+'</small></p>').join(""):'<p>当前检查窗口内暂无已记录公告，或公告检查尚未完成。</p>')+'</div>'+def("策略版本",x.strategy_version||"暂无");}
+$("stock-reasons").innerHTML='<div class="quiet-note"><h3>候选依据</h3>'+((x.reasons||[]).length?(x.reasons||[]).map(s=>'<p>'+esc(s)+'</p>').join(""):'<p>暂无已记录的候选理由</p>')+scoreExplanation(x,x.normalized_score)+'</div><div class="quiet-note"><h3>近期公告</h3>'+(events.length?events.map(e=>'<p><a href="'+esc(e.source_url)+'" target="_blank" rel="noopener noreferrer">'+esc(e.title)+'</a> <small>'+time(e.announced_at)+' · '+esc(zh(e.level))+'</small></p>').join(""):'<p>当前检查窗口内暂无已记录公告，或公告检查尚未完成。</p>')+'</div>'+def("策略版本",x.strategy_version||"暂无");}
 document.addEventListener("click",e=>{
   const target=e.target.closest("[data-stock]");
   if(!target)return;

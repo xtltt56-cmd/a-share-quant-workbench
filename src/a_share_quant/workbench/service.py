@@ -1248,6 +1248,8 @@ def _official_signal_payload(
         "symbol": signal.symbol,
         "name": signal.name,
         "normalized_score": signal.normalized_score,
+        "score_explanation": (signal.score_explanation.to_dict()
+                              if signal.score_explanation else None),
         "strategy_version": signal.strategy_version,
         "model_version": signal.model_version,
         "feature_version": signal.feature_version,

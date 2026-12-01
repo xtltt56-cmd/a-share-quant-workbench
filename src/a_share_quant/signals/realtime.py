@@ -15,6 +15,7 @@ from a_share_quant.contracts.modes import validate_data_mode
 from a_share_quant.contracts.realtime import DataQualityStatus
 from a_share_quant.data.normalization import normalize_symbol
 from a_share_quant.signals.frequency import ModelFrequency
+from a_share_quant.signals.score_explanation import ScoreExplanation
 
 
 class RealtimeSignalState(str, Enum):
@@ -69,6 +70,7 @@ class OfficialModelSignal:
     average_amount: float | None = None
     invalidation_price: float | None = None
     model_bundle_digest: str = ""
+    score_explanation: ScoreExplanation | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "symbol", normalize_symbol(self.symbol))
@@ -119,6 +121,10 @@ class OfficialModelSignal:
             if not isfinite(number) or number <= 0:
                 raise ValueError(f"{numeric_field} must be positive and finite")
             object.__setattr__(self, numeric_field, number)
+        if self.score_explanation is not None and not isinstance(
+            self.score_explanation, ScoreExplanation
+        ):
+            raise ValueError("invalid score explanation")
         bundle = str(self.model_bundle_digest).strip().lower()
         if bundle and (
             len(bundle) != 64 or any(character not in "0123456789abcdef" for character in bundle)

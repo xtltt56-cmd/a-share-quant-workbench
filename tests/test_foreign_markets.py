@@ -37,6 +37,10 @@ def test_ranking_requires_consecutive_sessions_and_uses_adjusted_prices():
     assert [row["symbol"] for row in ranked] == ["00700"]
     assert ranked[0]["ret60"] == pytest.approx(0.6)
     assert ranked[0]["close"] == 300
+    evidence = ranked[0]["score_explanation"]
+    assert evidence["population"] == evidence["population_rank"] == 1
+    assert [row["weight"] for row in evidence["factors"]] == [0.45, 0.35, 0.20]
+    assert sum(row["contribution"] for row in evidence["factors"]) == ranked[0]["score"]
 
 
 def test_market_endpoints_and_favorites_are_scoped(tmp_path, monkeypatch):

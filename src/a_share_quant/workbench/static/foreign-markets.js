@@ -81,7 +81,7 @@
     ]);
     return panel(title,
       '<div class="table-scroll">' + table(
-        ["排名", "股票", "研究分数", "20日涨跌", "60日涨跌", "20日波动", "日线收盘",
+        ["排名", "股票", "样本内研究分数", "20日涨跌", "60日涨跌", "20日波动", "日线收盘",
           "研究价格区间", "公告"], rows
       ) + '</div>',
       coverage + " · 复权收益和波动率排序 · " + (historical ? "历史数据截至 " : "数据截至 ")
@@ -558,6 +558,7 @@
     $("foreign-stock-title").textContent = symbol;
     $("foreign-stock-meta").textContent = "";
     detailNote.textContent = "读取日线中…";
+    $("foreign-stock-score").textContent = "读取评分依据";
     stockRefresh.hidden = true;
     $("foreign-stock-agent").hidden = true;
     $("foreign-disclosure-status").textContent = "等待确认证券";
@@ -589,6 +590,11 @@
       $("foreign-stock-title").textContent = quote.name + " · " + quote.symbol;
       $("foreign-stock-meta").textContent = [quote.exchange, quote.currency,
         quote.research_sample ? "日选研究样本" : "未纳入日选样本"].join(" · ");
+      const ranked = [...(data?.candidates || []), ...(data?.historical_candidates || [])]
+        .find(candidate => candidate.listing_id === quote.listing_id);
+      $("foreign-stock-score").innerHTML = quote.research_sample
+        ? scoreExplanation(ranked, ranked?.score)
+        : '<p class="muted">该证券未纳入当前日选研究样本。</p>';
       const last = quote.bars.at(-1);
       const priceInfo = last ? quote.source + " · 截至 " + last.date + " · 收盘 "
         + price(last.close, quote.currency) + " · " + quote.bars.length + " 根日线" : "";

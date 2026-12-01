@@ -92,6 +92,9 @@ def test_market_switch_keeps_research_and_ledgers_isolated(tmp_path):
             expect(page.locator("#security-results")).to_contain_text("已添加")
             page.locator("#security-results [data-foreign-symbol]").click()
             expect(page.locator("#foreign-stock-chart canvas").first).to_be_visible()
+            page.get_by_text("查看研究评分依据", exact=True).click()
+            expect(page.locator("#foreign-stock-score")).to_contain_text("45%")
+            expect(page.locator("#foreign-stock-score")).to_contain_text("样本排名")
             board_lot = service.security("HK", "00700")["board_lot"]
             expect(page.locator("#foreign-stock-note")).to_contain_text(f"每手 {board_lot} 股")
             page.locator("#close-foreign-stock").click()

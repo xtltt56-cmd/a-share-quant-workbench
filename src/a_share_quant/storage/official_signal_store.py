@@ -12,6 +12,7 @@ from threading import RLock
 from typing import Any
 
 from a_share_quant.signals.realtime import OfficialModelSignal
+from a_share_quant.signals.score_explanation import ScoreExplanation
 
 
 class OfficialSignalStore:
@@ -220,6 +221,7 @@ class OfficialSignalStore:
         if not isinstance(payload, dict):
             raise ValueError("invalid official signal row")
         payload = dict(payload)
+        score_explanation = payload.pop("score_explanation", None)
         if set(payload) == cls._SIGNAL_FIELDS - {"model_bundle_digest"}:
             payload["model_bundle_digest"] = ""
         if set(payload) != cls._SIGNAL_FIELDS:
@@ -247,6 +249,8 @@ class OfficialSignalStore:
             average_amount=payload["average_amount"],
             invalidation_price=payload["invalidation_price"],
             model_bundle_digest=payload["model_bundle_digest"],
+            score_explanation=(ScoreExplanation.from_dict(score_explanation)
+                               if score_explanation is not None else None),
         )
 
     @staticmethod
@@ -270,6 +274,8 @@ class OfficialSignalStore:
             "average_amount": signal.average_amount,
             "invalidation_price": signal.invalidation_price,
             "model_bundle_digest": signal.model_bundle_digest,
+            **({"score_explanation": signal.score_explanation.to_dict()}
+               if signal.score_explanation else {}),
         }
 
 
