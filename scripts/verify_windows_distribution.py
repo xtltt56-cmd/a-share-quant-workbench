@@ -71,6 +71,7 @@ def smoke_workbench(root: Path, version: str) -> None:
         worker = subprocess.Popen(
             [str(root / "runtime" / "python.exe"), "-X", "utf8",
              str(root / "scripts" / "quant_cli.py"), "workbench", "--offline", "--port", str(port),
+             "--advisory-ledger", ".runtime/advisory/account-ledger.jsonl",
              "--advisory-initial-cash", "0"],
             cwd=root, env={**os.environ, "PYTHONPATH": str(root / "src")},
             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
