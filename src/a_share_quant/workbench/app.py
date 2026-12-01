@@ -317,6 +317,7 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
         if path in {
             "/api/foreign/refresh", "/api/foreign/favorite",
             "/api/foreign/ledger-preview", "/api/foreign/ledger-record",
+            "/api/foreign/ledger-import-preview", "/api/foreign/ledger-import-confirm",
             "/api/foreign/catalog-refresh", "/api/foreign/history-refresh",
             "/api/foreign/disclosures-refresh", "/api/foreign/validation-replay",
             "/api/foreign/settlement-preview", "/api/foreign/settlement-confirm",
@@ -478,7 +479,11 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 )
             else:
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 1 <= size <= 1024:
+                ledger_import = path in {
+                    "/api/foreign/ledger-import-preview", "/api/foreign/ledger-import-confirm",
+                }
+                maximum = 128 * 1024 if ledger_import else 1024
+                if not 1 <= size <= maximum:
                     self.close_connection = True
                     raise ValueError("市场操作请求大小无效")
                 self.connection.settimeout(3)
@@ -505,6 +510,8 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                     and all(isinstance(value, str) for value in body.values())
                 ):
                     result = service.security(market, body["symbol"], body["listing_id"], force=True)
+                elif ledger_import:
+                    result = service.import_ledger(market, body, commit=path.endswith("-confirm"))
                 elif path in {"/api/foreign/ledger-preview", "/api/foreign/ledger-record"}:
                     result = service.record(market, body, commit=path.endswith("-record"))
                 elif path in {"/api/foreign/settlement-preview", "/api/foreign/settlement-confirm"}:

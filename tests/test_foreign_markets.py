@@ -75,6 +75,20 @@ def test_market_endpoints_and_favorites_are_scoped(tmp_path, monkeypatch):
             call("/favorite?market=HK", {"symbol": "00700", "action": "remove"})
         assert denied.value.code == 403
         assert ForeignMarkets(tmp_path, allow_network=False).state("HK")["favorites"]
+        csv = ("external_id,action,date,symbol,quantity,price,fee,amount\n"
+               "deposit-1,deposit,2026-11-20,,,,,1000\n"
+               "purchase-1,buy,2026-11-20,AAPL,2,100,2,\n")
+        preview = call("/ledger-import-preview?market=US", {"csv": csv}, headers=write)
+        assert preview["added"] == 2 and preview["account"]["cash"] == "798.00"
+        assert call("/account?market=US")["cash"] == "0.00"
+        with pytest.raises(HTTPError) as stale:
+            call("/ledger-import-confirm?market=US",
+                 {"csv": csv, "token": "a" * 64}, headers=write)
+        assert stale.value.code == 400
+        payload = {"csv": csv, "token": preview["token"]}
+        assert call("/ledger-import-confirm?market=US", payload, headers=write)["added"] == 2
+        assert call("/ledger-import-confirm?market=US", payload, headers=write)["duplicates"] == 2
+        assert call("/account?market=HK")["cash"] == "0.00"
     finally:
         server.shutdown()
         server.server_close()

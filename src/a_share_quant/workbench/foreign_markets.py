@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from a_share_quant import __version__
+from a_share_quant.account.foreign_import import ledger_csv_rows
 from a_share_quant.account.foreign_ledger import (
     account_snapshot,
     estimated_hk_levies,
@@ -814,31 +816,10 @@ class ForeignMarkets:
         with self.locks[market]:
             ledger = self._load(market, "ledger", _LEDGER_BYTES)
             events = ledger.get("events", [])
-            symbol = data.get("symbol", "") if isinstance(data, dict) else ""
-            if not isinstance(symbol, str):
-                raise ValueError("股票代码无效")
-            symbol = normalize_code(market, symbol)
-            requested_id = data.get("listing_id", "") if isinstance(data, dict) else ""
-            if not isinstance(requested_id, str):
-                raise ValueError("证券标识无效")
-            row, active = self._lookup(market, symbol, requested_id)
-            if row and row["currency"] != MARKET_META[market]["currency"]:
-                raise ValueError("证券柜台币种与本市场账本币种不同")
-            fields = ({key: value for key, value in data.items() if key != "listing_id"}
-                      if isinstance(data, dict) else data)
-            if isinstance(fields, dict) and "symbol" in fields:
-                fields["symbol"] = symbol
-            event = prepare_event(market, fields, {symbol: row} if row and active else {}, now)
-            existing = next((record for record in events if record["id"] == event["id"]), None)
+            event, row = self._record_event(market, data, now)
+            existing = next((item for item in events if item["id"] == event["id"]), None)
             if existing is not None:
-                saved_id = existing.get("listing_id", legacy_listing_id(market, symbol))
-                if any(existing.get(key) != value for key, value in event.items()
-                       if key not in {"settles_on", "settlement_status"}) or (
-                    row and saved_id != row["listing_id"]
-                ):
-                    raise ValueError("该记录编号已用于另一笔交易")
-            if "symbol" in event:
-                event.update(listing_id=row["listing_id"], security=public_security(row))
+                self._assert_same_event(market, existing, event)
             updated = {**ledger, "events": events if existing else [*events, event]}
             result = self._account_view(market, updated, now, existing_count=len(events))
             if commit and existing is None:
@@ -850,6 +831,71 @@ class ForeignMarkets:
                 if market == "HK" and rules.get("board_lot_as_of") == result["today"]:
                     result["levies"] = estimated_hk_levies(event, rules)
             return {**result, "event": event, "committed": commit}
+
+    def _record_event(self, market: str, data: dict, now: datetime) -> tuple[dict, dict | None]:
+        if not isinstance(data, dict):
+            raise ValueError("账本记录格式无效")
+        symbol = data.get("symbol", "")
+        requested_id = data.get("listing_id", "")
+        if not isinstance(symbol, str) or not isinstance(requested_id, str):
+            raise ValueError("股票代码或证券标识无效")
+        symbol = normalize_code(market, symbol)
+        row, active = self._lookup(market, symbol, requested_id)
+        if row and row["currency"] != MARKET_META[market]["currency"]:
+            raise ValueError("证券柜台币种与本市场账本币种不同")
+        fields = {key: value for key, value in data.items() if key != "listing_id"}
+        if "symbol" in fields:
+            fields["symbol"] = symbol
+        event = prepare_event(market, fields, {symbol: row} if row and active else {}, now)
+        if "symbol" in event:
+            event.update(listing_id=row["listing_id"], security=public_security(row))
+        return event, row
+
+    @staticmethod
+    def _assert_same_event(market: str, existing: dict, incoming: dict) -> None:
+        ignored = {"settles_on", "settlement_status", "security", "listing_id"}
+        if any(existing.get(key) != value for key, value in incoming.items() if key not in ignored):
+            raise ValueError("该记录编号已用于另一笔交易")
+        if incoming.get("listing_id") and existing.get(
+            "listing_id", legacy_listing_id(market, incoming["symbol"]),
+        ) != incoming["listing_id"]:
+            raise ValueError("该记录编号关联的上市证券已变化")
+
+    def import_ledger(self, market: str, data: dict, *, commit: bool) -> dict:
+        expected_fields = {"csv", "token"} if commit else {"csv"}
+        if not isinstance(data, dict) or set(data) != expected_fields:
+            raise ValueError("账本导入请求格式无效")
+        token = data.get("token", "")
+        if commit and (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token)):
+            raise ValueError("请在预览后确认导入")
+        rows = ledger_csv_rows(market, data["csv"])
+        now = datetime.now(timezone.utc)
+        with self.locks[market]:
+            ledger = self._load(market, "ledger", _LEDGER_BYTES)
+            prior = ledger.get("events", [])
+            seen = {event["id"]: event for event in prior}
+            added = []
+            for csv_row in rows:
+                event, _ = self._record_event(market, csv_row, now)
+                existing = seen.get(event["id"])
+                if existing is None:
+                    added.append(event)
+                    seen[event["id"]] = event
+                else:
+                    self._assert_same_event(market, existing, event)
+            added.sort(key=lambda event: event["date"])
+            updated = {**ledger, "events": [*prior, *added]}
+            result = self._account_view(market, updated, now, existing_count=len(prior))
+            anchor = canonical_bytes([market, ledger, added])
+            expected = hmac.new(self.settlement_token_key, anchor, hashlib.sha256).hexdigest()
+            if commit and added:
+                if not hmac.compare_digest(expected, token):
+                    raise ValueError("账本已变化或导入预览已失效，请重新预览")
+                self._save(market, "ledger", updated, _LEDGER_BYTES)
+            return {
+                "account": result, "added": len(added), "duplicates": len(rows) - len(added),
+                "token": expected if not commit else "", "committed": commit,
+            }
 
     def favorite(self, market: str, symbol: str, action: str, listing_id: str = "") -> None:
         symbol = normalize_code(market, symbol)

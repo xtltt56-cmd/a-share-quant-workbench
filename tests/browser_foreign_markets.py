@@ -148,6 +148,15 @@ def test_market_switch_keeps_research_and_ledgers_isolated(tmp_path):
             expect(page.locator("#foreign-account-summary")).to_contain_text("65,900.20 HKD")
             us.locator('[data-page="holdings"]').click()
             expect(us.locator("#foreign-account-summary")).to_contain_text("0.00 USD")
+            csv = ("external_id,action,date,symbol,quantity,price,fee,amount\n"
+                   f"cash-wire,deposit,{service.state('US')['as_of']},,,,,500\n")
+            us.locator('#foreign-ledger-import input[name="file"]').set_input_files({
+                "name": "fills.csv", "mimeType": "text/csv", "buffer": csv.encode(),
+            })
+            us.get_by_role("button", name="预览 CSV").click()
+            expect(us.locator("#foreign-ledger-import-status")).to_contain_text("新增 1 笔")
+            us.get_by_role("button", name="确认导入").click()
+            expect(us.locator("#foreign-account-summary")).to_contain_text("500.00 USD")
             page.set_viewport_size({"width": 390, "height": 844})
             expect(page.locator("#market-switch")).to_be_visible()
             page.locator("#market-switch").select_option("CN")

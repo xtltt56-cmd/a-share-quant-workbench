@@ -315,7 +315,22 @@
               <button type="button" id="foreign-ledger-confirm" class="primary" hidden>确认记账</button>
             </div>
           </form>
-          <div id="foreign-ledger-preview" role="status"></div>`);
+          <div id="foreign-ledger-preview" role="status"></div>`)
+        + panel("导入 " + data.currency + " 账本 CSV", `
+          <form id="foreign-ledger-import">
+            <p class="muted">采用本表头和市场当地日期。每个外部成交编号须对应一笔记录。
+            新记录的日期须从当前账本最后一日开始。</p>
+            <a download="foreign-ledger-template.csv"
+               href="data:text/csv;charset=utf-8,external_id,action,date,symbol,quantity,price,fee,amount%0A">
+              下载 CSV 模板</a>
+            <label>成交文件<input name="file" type="file" accept=".csv,text/csv" required></label>
+            <div class="toolbar">
+              <button type="submit">预览 CSV</button>
+              <button type="button" class="primary" id="foreign-ledger-import-confirm" hidden>
+                确认导入</button>
+            </div>
+          </form>
+          <div id="foreign-ledger-import-status" role="status"></div>`);
       const form = $("foreign-ledger");
       form.elements.date.value = account?.today || "";
       form.elements.action.onchange = () => {
@@ -360,6 +375,7 @@
         renderHoldings();
         $("foreign-ledger-preview").textContent = "已保存到" + marketName + "本地账本";
       }, "foreign-ledger-preview");
+      bindLedgerImport();
       loadAccount();
     }
     if (!account) {
@@ -401,6 +417,40 @@
       + (reviews.length ? panel("交收差异", '<div class="table-scroll">'
         + table(["成交日", "股票", "原交收日", "修订估计", "操作"], reviews)
         + '</div>', "待核对 " + account.settlement_review_count + " 笔") : "");
+  }
+
+  function bindLedgerImport() {
+    const form = $("foreign-ledger-import");
+    const confirm = $("foreign-ledger-import-confirm");
+    const feedback = "foreign-ledger-import-status";
+    let proposal;
+    const clear = () => { proposal = null; confirm.hidden = true; $(feedback).textContent = ""; };
+    form.elements.file.onchange = clear;
+    form.onsubmit = event => {
+      event.preventDefault();
+      action(event.submitter, async () => {
+        clear();
+        const file = form.elements.file.files[0];
+        if (!file || file.size > 64 * 1024) throw new Error("请选择 64 KB 内的 UTF-8 CSV");
+        const csv = await file.text();
+        const result = await api(endpoint("ledger-import-preview"), {csv}, "foreign-markets");
+        if (!form.isConnected || form.elements.file.files[0] !== file) return;
+        proposal = {csv, token:result.token};
+        confirm.hidden = !result.added;
+        $(feedback).textContent = "新增 " + result.added + " 笔 · 重复 " + result.duplicates
+          + " 笔 · 导入后可用资金 " + cash(result.account.cash)
+          + " · 待交收 " + cash(result.account.pending);
+      }, feedback);
+    };
+    confirm.onclick = () => action(confirm, async () => {
+      if (!proposal) return;
+      const result = await api(endpoint("ledger-import-confirm"), proposal, "foreign-markets");
+      if (!form.isConnected) return;
+      clear();
+      account = result.account;
+      renderHoldings();
+      $(feedback).textContent = "已导入 " + result.added + " 笔，本次跳过重复 " + result.duplicates + " 笔";
+    }, feedback);
   }
 
   function settlementButton(id, symbol, day) {
