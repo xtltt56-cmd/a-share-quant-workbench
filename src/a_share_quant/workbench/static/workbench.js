@@ -46,6 +46,30 @@ let state={},account={},guidance={},governance={},modelHealth={},workflow={},act
 const prefs={get(k, fallback){try{return JSON.parse(localStorage.getItem(k))??fallback;}catch{return fallback;}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch{}}};
 const marketParam = new URLSearchParams(location.search).get("market");
 const marketPreference = marketParam || prefs.get("quant-market", "CN");
+const marketDataCoverage = {
+  CN: [
+    ["证券搜索", "本地证券名录与行情索引", "搜索范围取决于当前可读取的本地名录。"],
+    ["日线研究", "BaoStock", "按交易日校验日线。数据过期时限制当前信号。"],
+    ["盘中观察", "腾讯公开报价，兼容 AKShare 公共源", "按行情时间和优先股票覆盖率核验。失效的缓存标为过期。"],
+    ["公告风险", "巨潮资讯", "公开公告筛查。未完成和触发风险的项目进入核查。"],
+  ],
+  US: [
+    ["证券搜索", "Nasdaq Trader 免费公开名录", "搜索受支持的在册股票。更新失败时使用最近名录或内置样本。"],
+    ["日线研究", "新浪财经或 Alpaca Basic 的 SIP 历史日线", "个股按需载入日线。日选使用固定研究样本。"],
+    ["盘中观察", "Alpaca Basic 的 IEX 单交易所成交", "使用免费账户凭据，仅覆盖 IEX。缺少凭据或新鲜成交时显示降级状态。"],
+    ["公告风险", "SEC EDGAR", "已识别公司的公开申报。来源异常时提示覆盖缺口。"],
+  ],
+  HK: [
+    ["证券搜索", "港交所免费公开证券名录", "搜索受支持的在册股票。更新失败时使用最近名录或内置样本。"],
+    ["日线研究", "新浪财经港股日线", "个股按需载入日线。日选使用固定研究样本。"],
+    ["盘中观察", "新浪财经港股公开快照", "按报价时间核验自选股票。过期或缺失时显示降级状态。"],
+    ["公告风险", "披露易", "公开公告索引。无法确认完整性时保留覆盖提示。"],
+  ],
+};
+function marketDataCoverageTable(market) {
+  return '<div class="table-scroll">' + table(["功能", "免费来源", "覆盖与降级"],
+    marketDataCoverage[market].map(row => row.map(esc))) + '</div>';
+}
 const selectedMarket = ["CN", "US", "HK"].includes(marketPreference) ? marketPreference : "CN";
 $("market-switch").value = selectedMarket;
 if (marketParam) prefs.set("quant-market", selectedMarket);
@@ -353,6 +377,7 @@ function updateNav(){const collapsed=document.body.classList.contains("nav-colla
 document.body.classList.toggle("nav-collapsed",prefs.get("quant-nav-collapsed",false));updateNav();
 $("collapse-nav").onclick=()=>{document.body.classList.toggle("nav-collapsed");prefs.set("quant-nav-collapsed",document.body.classList.contains("nav-collapsed"));updateNav();chart?.resize();};
 if (selectedMarket === "CN") {
+  $("system-data-coverage").innerHTML = marketDataCoverageTable(selectedMarket);
   load();
   setInterval(() => { if (!document.hidden) load(); }, 15000);
 }

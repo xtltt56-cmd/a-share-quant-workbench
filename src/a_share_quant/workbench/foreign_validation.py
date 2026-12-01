@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from hashlib import sha256
 from statistics import fmean
 from typing import Any
+from zoneinfo import ZoneInfo
+
+from a_share_quant.market.foreign_sessions import TIMEZONES
+from a_share_quant.storage.atomic_json import canonical_bytes
 
 MODEL_VERSION = "foreign-rule-v1"
 TOP_K = 5
@@ -116,6 +122,77 @@ def historical_replay(
     }
 
 
+def observation_input(
+    market: str, catalog: dict, snapshot: dict, sample: dict, ranks: list[dict], now: datetime,
+) -> dict | None:
+    """Record the exact cohort and digests available before the next open."""
+    if not catalog or not snapshot.get("as_of") or not ranks:
+        return None
+    signal_day = date.fromisoformat(snapshot["as_of"])
+    catalog_day = date.fromisoformat(catalog["as_of"])
+    captured = datetime.fromisoformat(catalog["updated_at"])
+    daily_updated = datetime.fromisoformat(snapshot["updated_at"])
+    local_day = now.astimezone(ZoneInfo(TIMEZONES[market])).date()
+    if not (
+        signal_day - timedelta(days=7) <= catalog_day <= min(signal_day, local_day)
+        and captured <= now and daily_updated <= now
+    ):
+        return None
+    identities = {symbol: item["listing_id"] for symbol, item in catalog["rows"].items()}
+    eligible = {row["symbol"] for row in ranks}
+    membership = {}
+    for symbol, item in sample.items():
+        identity = item["listing_id"]
+        if identities.get(symbol) != identity:
+            status = "NOT_IN_CATALOG"
+        elif symbol in eligible:
+            status = "ELIGIBLE"
+        else:
+            status = "INCOMPLETE_HISTORY"
+        membership[symbol] = {"listing_id": identity, "status": status}
+    return {
+        "catalog_date": catalog_day.isoformat(),
+        "catalog_received_at": captured.isoformat(),
+        "catalog_size": len(identities),
+        "catalog_sha256": sha256(canonical_bytes(identities)).hexdigest(),
+        "daily_received_at": daily_updated.isoformat(),
+        "daily_sha256": sha256(canonical_bytes(snapshot)).hexdigest(),
+        "membership": membership,
+    }
+
+
+def frozen_observation_report(ledger: dict, expected: str) -> dict:
+    """Summarize only pre-open observations with contemporaneous membership evidence."""
+    evidence = ledger.get("inputs", {})
+    groups: dict[tuple[str, str, int, int], list[dict]] = defaultdict(list)
+    for row in ledger.get("observations", {}).values():
+        if row.get("input_id") in evidence:
+            key = (row["model_version"], row["source"], row["cost_bps_per_side"], row["horizon"])
+            groups[key].append(row)
+    reports = []
+    for (version, source, cost, horizon), rows in sorted(groups.items()):
+        selected = []
+        last_exit = ""
+        overlaps = due = waiting = 0
+        for row in sorted(rows, key=lambda item: item["entry"]):
+            if row["exit"] > expected:
+                waiting += 1
+            elif row["outcomes"] is None:
+                due += 1
+            elif row["entry"] <= last_exit:
+                overlaps += 1
+            else:
+                selected.append(row)
+                last_exit = row["exit"]
+        reports.append({
+            "version": version, "source": source, "cost_bps_per_side": cost, "horizon": horizon,
+            "tested": len(selected), "overlaps": overlaps, "due": due, "waiting": waiting,
+            "first": selected[0]["entry"] if selected else None,
+            "last": last_exit or None,
+            "summary": _summary([row["outcomes"] for row in selected]),
+        })
+    return {"verified_input_days": len(evidence), "reports": reports}
+
 def advance_observations(
     market: str,
     ledger: dict,
@@ -130,6 +207,7 @@ def advance_observations(
     now: datetime,
     opens: dict[str, datetime],
     track_gaps: bool = False,
+    input_evidence: Callable[[], dict | None] | None = None,
 ) -> tuple[dict, bool]:
     records = dict(ledger.get("observations", {}))
     series = _indices(rows)
@@ -189,11 +267,21 @@ def advance_observations(
     next_sessions = sessions[signal_index + 1 : signal_index + 1 + max(_HORIZONS)]
     if len(next_sessions) < max(_HORIZONS) or now >= opens[next_sessions[0]]:
         return document, changed
+    input_id = f"{MODEL_VERSION}/{as_of}"
+    missing_horizons = [
+        horizon for horizon in _HORIZONS if f"{input_id}/{horizon}" not in records
+    ]
+    if not missing_horizons:
+        return document, changed
+    inputs = dict(document.get("inputs", {}))
+    if input_id not in inputs and input_evidence is not None:
+        evidence = input_evidence()
+        if evidence is not None:
+            inputs[input_id] = evidence
+            document["inputs"] = inputs
     baskets = _baskets(ranks)
-    for horizon in _HORIZONS:
-        record_id = f"{MODEL_VERSION}/{as_of}/{horizon}"
-        if record_id in records:
-            continue
+    for horizon in missing_horizons:
+        record_id = f"{input_id}/{horizon}"
         records[record_id] = {
             "market": market,
             "as_of": as_of,
@@ -207,6 +295,7 @@ def advance_observations(
             "listing_ids": {row["symbol"]: row["listing_id"] for row in ranks},
             "scores": {row["symbol"]: row["score"] for row in ranks},
             "baskets": baskets,
+            "input_id": input_id if input_id in inputs else None,
             "outcomes": None,
         }
         changed = True

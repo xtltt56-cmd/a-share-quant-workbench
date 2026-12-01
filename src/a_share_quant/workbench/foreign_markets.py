@@ -56,7 +56,9 @@ from a_share_quant.workbench.foreign_signals import daily_price_reference
 from a_share_quant.workbench.foreign_validation import (
     MODEL_VERSION,
     advance_observations,
+    frozen_observation_report,
     historical_replay,
+    observation_input,
     observation_summary,
 )
 
@@ -408,12 +410,13 @@ class ForeignMarkets:
                     and report.get("input_updated_at") == snapshot.get("updated_at")
                 ),
                 "observations": observation_summary(ledger, cutoff.isoformat()),
+                "frozen_reports": frozen_observation_report(ledger, cutoff.isoformat()),
                 "observation_notice": self.observation_errors.get(market),
             }
 
     def _advance_validation(
         self, market: str, snapshot: dict, pool: dict, ranks: list[dict],
-        cutoff: str, schedule: pd.DataFrame, now: datetime,
+        cutoff: str, schedule: pd.DataFrame, now: datetime, *, sample: dict,
     ) -> None:
         as_of = snapshot.get("as_of")
         try:
@@ -425,6 +428,9 @@ class ForeignMarkets:
                 source=snapshot.get("source", MARKET_META[market]["source"]),
                 pool=pool, now=now, opens=dict(zip(sessions, schedule["open"], strict=True)),
                 track_gaps=True,
+                input_evidence=lambda: observation_input(
+                    market, self._catalog(market), snapshot, sample, ranks, now,
+                ),
             )
             if changed:
                 self._save(market, "observations", updated, _OBSERVATION_BYTES)
@@ -442,6 +448,8 @@ class ForeignMarkets:
             self.stop.wait(45)
 
     def _validation_tick(self, market: str, now: datetime) -> None:
+        if self.allow_network:
+            self.refresh_catalog(market)
         with self.locks[market]:
             snapshot = self._load(market, "daily", _SNAPSHOT_BYTES)
             source = snapshot.get("source", MARKET_META[market]["source"])
@@ -451,11 +459,13 @@ class ForeignMarkets:
             key = (snapshot.get("updated_at"), cutoff, session)
             if self.observed_snapshots.get(market) == key:
                 return
-            _, pool = self._market_sample(market)
+            sample, pool = self._market_sample(market)
             dates = [stamp.date().isoformat() for stamp in schedule.loc[:str(cutoff)].index[-61:]]
             ranks = _ranking(snapshot.get("bars", {}), pool, dates, str(next_day))
             accepted = ranks if len(ranks) * 5 >= len(UNIVERSES[market]) * 4 else []
-            self._advance_validation(market, snapshot, pool, accepted, str(cutoff), schedule, now)
+            self._advance_validation(
+                market, snapshot, pool, accepted, str(cutoff), schedule, now, sample=sample,
+            )
             if market not in self.observation_errors:
                 self.observed_snapshots[market] = key
 

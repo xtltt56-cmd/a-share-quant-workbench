@@ -174,7 +174,8 @@
           : data.refresh.attempts + "/" + data.refresh.maximum_attempts)
         + def("下次重试", data.refresh?.next_retry_at ? time(data.refresh.next_retry_at) : null)
         + settings
-        + '<p><a href="#agent-settings">分析助手设置 →</a></p>') + poolPanel();
+        + '<p><a href="#agent-settings">分析助手设置 →</a></p>')
+        + panel("免费数据覆盖", marketDataCoverageTable(data.market)) + poolPanel();
     }
     if (search.open) renderSearch();
     if (detail.open) updateFavorite();
@@ -187,6 +188,7 @@
   function renderValidation() {
     const report = validation?.replay;
     const observed = validation?.observations;
+    const frozen = validation?.frozen_reports;
     const strategyNames = {score:"现行评分 · 前 5 只", equal:"样本内等权", momentum:"60 日动量 · 前 5 只"};
     const rows = report ? Object.entries(report.reports).flatMap(([horizon, result]) =>
       Object.entries(result.summary).map(([strategy, metrics]) => [
@@ -195,6 +197,14 @@
         result.tested ? String(metrics.up_windows) + "/" + result.tested : "—",
       ])
     ) : [];
+    const frozenRows = (frozen?.reports || []).flatMap(result =>
+      Object.entries(result.summary).map(([strategy, metrics]) => [
+        esc(result.source), esc(result.version), result.horizon + " 日", strategyNames[strategy],
+        String(result.cost_bps_per_side), String(result.tested), String(result.overlaps),
+        String(result.due), String(result.waiting),
+        percent(metrics.net_return), percent(metrics.max_drawdown),
+      ])
+    );
     const recent = (observed?.latest || []).map(row => [
       esc(row.as_of), esc(row.entry + " → " + row.exit), String(row.horizon),
       esc((row.baskets?.score || []).join("、")),
@@ -221,6 +231,14 @@
           : empty("刷新日选后可运行回放"))
         + '<p class="muted">样本来自当前名单，有幸存者偏差。各持有期用互不重叠的窗口，'
         + '有缺口的窗口跳过，回撤按窗口末计算。回放使用假设成本和日线成交价，不代表实盘表现。</p>')
+      + panel("有同期名录证据的前瞻结果",
+        '<p>开盘前锁定样本成员、名录日期和行情快照指纹。按模型、行情源和假设成本分别核算，'
+        + '已结算的同持有期窗口按时间顺序去除重叠。</p>'
+        + (frozenRows.length ? '<div class="table-scroll">' + table(["行情源", "模型", "持有",
+          "方案", "单边成本（基点）", "有效窗口", "跳过重叠", "到期待核对", "等待到期",
+          "累计净收益", "窗口末最大回撤"], frozenRows) + '</div>'
+          : empty("等待开盘前锁定带同期名录证据的样本")),
+        frozen?.verified_input_days ? "已锁定 " + frozen.verified_input_days + " 个数据日" : "")
       + panel("前瞻观察", observed
         ? '<div class="stats">' + stat("已锁定", observed.recorded) + stat("已核算", observed.settled)
           + stat("等待到期", observed.waiting) + stat("待复核", observed.needs_review)

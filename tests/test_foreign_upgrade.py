@@ -6,7 +6,12 @@ import pytest
 from a_share_quant.workbench.foreign_disclosures import ForeignDisclosures
 from a_share_quant.workbench.foreign_markets import _ranking
 from a_share_quant.workbench.foreign_signals import _grid_price, daily_price_reference
-from a_share_quant.workbench.foreign_validation import advance_observations, historical_replay
+from a_share_quant.workbench.foreign_validation import (
+    advance_observations,
+    frozen_observation_report,
+    historical_replay,
+    observation_input,
+)
 
 
 @pytest.fixture
@@ -86,6 +91,40 @@ def test_forward_freezes_before_open_and_requires_same_listing_and_source(sample
     five, twenty = result["observations"].values()
     assert five["outcomes"] is not None and twenty["outcomes"] is None
     assert five["baskets"] == next(iter(ledger["observations"].values()))["baskets"]
+
+
+def test_frozen_input_counts_only_evidenced_nonoverlapping_windows(sample):
+    days, opens, pool, rows = sample
+    ledger = {}
+    for index in (60, 61, 62, 65):
+        previous = {symbol: bars[:index + 1] for symbol, bars in rows.items()}
+        ranks = _ranking(previous, pool, days[index - 60:index + 1], days[index + 1])
+        now = opens[days[index + 1]] - timedelta(seconds=1)
+        updated = (now - timedelta(hours=1)).isoformat()
+        snapshot = {"as_of": days[index], "bars": previous, "updated_at": updated}
+        catalog = {"as_of": days[index], "rows": pool, "updated_at": updated}
+        if index == 62:
+            catalog["as_of"] = days[index + 1]
+        ledger, _ = advance_observations(
+            "US", ledger, ranks=ranks, rows=previous, sessions=days, as_of=days[index],
+            expected=days[index], source="public", pool=pool, now=now, opens=opens,
+            input_evidence=lambda: observation_input("US", catalog, snapshot, pool, ranks, now),
+        )
+    ledger, _ = advance_observations(
+        "US", ledger, ranks=[], rows=rows, sessions=days, as_of=days[71],
+        expected=days[71], source="public", pool=pool, now=opens[days[72]], opens=opens,
+    )
+    frozen = frozen_observation_report(ledger, days[71])
+    five, twenty = frozen["reports"]
+    assert frozen["verified_input_days"] == 3
+    assert (five["tested"], five["overlaps"], five["due"]) == (2, 1, 0)
+    assert five["first"] == days[61] and five["last"] == days[70]
+    assert twenty["tested"] == 0 and twenty["waiting"] == 3
+    entry = next(iter(ledger["inputs"].values()))
+    assert {row["status"] for row in entry["membership"].values()} == {"ELIGIBLE"}
+    assert len(entry["daily_sha256"]) == len(entry["catalog_sha256"]) == 64
+    assert not any(row["input_id"] for row in ledger["observations"].values()
+                   if row["as_of"] == days[62])
 
 
 def test_disclosure_partial_does_not_clear_earlier_risk(tmp_path, monkeypatch):

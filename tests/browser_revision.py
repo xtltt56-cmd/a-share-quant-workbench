@@ -36,6 +36,7 @@ def test_revision_browser():
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.goto(base + "/?market=CN#system")
+                expect(page.locator("#system-data-coverage")).to_contain_text("BaoStock")
                 expect(page.get_by_role("heading", name="本地备份与恢复")).to_be_visible()
                 page.get_by_role("button", name="导出三地备份").click()
                 expect(page.locator("#workspace-backup-message")).to_contain_text("已导出")
@@ -44,10 +45,15 @@ def test_revision_browser():
                 page.get_by_role("button", name="确认下次启动时恢复").click()
                 expect(page.locator("#workspace-backup-message")).to_contain_text("恢复已排队")
                 page.locator("#market-switch").select_option("US")
+                expect(page.get_by_role("heading", name="免费数据覆盖")).to_be_visible()
+                expect(page.locator("#foreign-view")).to_contain_text("仅覆盖 IEX")
                 page.get_by_role("link", name="模型观察", exact=True).click()
                 expect(page.get_by_text("近期缺口 2026-11-25")).to_be_visible()
+                expect(page.get_by_role("heading", name="有同期名录证据的前瞻结果")).to_be_visible()
                 page.set_viewport_size({"width": 390, "height": 844})
                 page.locator("#market-switch").select_option("HK")
+                page.get_by_role("link", name="数据与系统", exact=True).click()
+                expect(page.locator("#foreign-view")).to_contain_text("港交所免费公开证券名录")
                 page.get_by_role("link", name="我的持仓", exact=True).click()
                 expect(page.get_by_text("已结算可用资金")).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth") == 390
