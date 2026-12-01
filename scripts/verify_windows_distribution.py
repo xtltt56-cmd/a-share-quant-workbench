@@ -69,7 +69,7 @@ def smoke_workbench(root: Path, version: str) -> None:
     client = build_opener(ProxyHandler({}))
     with (root / "smoke.log").open("wb") as log:
         worker = subprocess.Popen(
-            [str(root / "runtime" / "python.exe"), "-X", "utf8",
+            [str(root / "runtime" / "python.exe"), "-X", "utf8", "-u",
              str(root / "scripts" / "quant_cli.py"), "workbench", "--offline", "--port", str(port),
              "--advisory-ledger", ".runtime/advisory/account-ledger.jsonl",
              "--advisory-initial-cash", "0"],
@@ -77,7 +77,9 @@ def smoke_workbench(root: Path, version: str) -> None:
             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
         )
         try:
-            deadline = time.monotonic() + 45
+            # A clean Windows extraction can spend tens of seconds loading
+            # scientific libraries before the loopback server is reachable.
+            deadline = time.monotonic() + 120
             while True:
                 try:
                     with client.open(base + "/api/workflow/health", timeout=2) as response:
@@ -86,7 +88,12 @@ def smoke_workbench(root: Path, version: str) -> None:
                 except (TimeoutError, URLError):
                     if worker.poll() is not None or time.monotonic() > deadline:
                         log.flush()
-                        raise RuntimeError((root / "smoke.log").read_text(encoding="utf-8"))
+                        detail = (root / "smoke.log").read_text(
+                            encoding="utf-8", errors="replace",
+                        )
+                        raise RuntimeError(
+                            f"packaged workbench startup failed (exit={worker.poll()}): {detail}"
+                        )
                     time.sleep(0.2)
             if not (health["process_ready"] and health["paper_only"]
                     and health["runtime_version"] == version
