@@ -255,6 +255,13 @@ class BaoStockDataProvider:
             execution_for_normalization = execution_raw.rename(
                 columns={"pctChg": "change_pct"}
             )
+            # BaoStock reports blank turnover for explicitly suspended sessions.
+            suspended = execution_info["trade_status"].eq("0").to_numpy()
+            for field in ("volume", "amount"):
+                if field in execution_for_normalization:
+                    values = execution_for_normalization[field]
+                    blank = values.astype(str).str.strip().eq("")
+                    execution_for_normalization.loc[blank & suspended, field] = "0"
             execution = normalize_daily_bars(
                 execution_for_normalization,
                 symbol=normalized,

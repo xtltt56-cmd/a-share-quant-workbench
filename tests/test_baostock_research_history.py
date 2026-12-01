@@ -149,6 +149,9 @@ def _fake_baostock(
                 rows[:] = [rows[2], rows[0], rows[1]]
         else:
             row_fields, rows = _history_rows(omit_status=omit_status)
+            # BaoStock omits volume and turnover amount on suspended dates.
+            for field in ("volume", "amount"):
+                rows[1][row_fields.index(field)] = ""
             if duplicate_execution_date:
                 rows.insert(1, rows[1].copy())
         if not omit_status:
@@ -195,6 +198,7 @@ def test_research_history_separates_adjusted_return_from_execution_close(
     assert pd.isna(history.loc[0, "research_return"])
     assert history.loc[1, "research_return"] == pytest.approx(-0.2)
     assert history.loc[2, "research_return"] == pytest.approx(0.5)
+    assert history.loc[1, ["volume", "amount"]].tolist() == [0, 0]
     assert not bool(history.loc[1, "tradable"])  # trade_status=0
     assert bool(history.loc[2, "tradable"])  # trade_status=1 and isST=0
     assert bool(history.loc[1, "is_st"])
