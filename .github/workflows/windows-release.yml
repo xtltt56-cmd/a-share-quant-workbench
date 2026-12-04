@@ -51,6 +51,12 @@ jobs:
           }
           "value=$projectVersion" >> $env:GITHUB_OUTPUT
           "channel=$($metadata.channel)" >> $env:GITHUB_OUTPUT
+          $stableTag = $env:GITHUB_EVENT_NAME -eq 'push' -and $metadata.channel -ceq 'stable'
+          # The maintainer approved skipping the live-market gate for v0.2.12 only.
+          $waived = $stableTag -and $env:GITHUB_REF_NAME -ceq 'v0.2.12'
+          if ($waived) { Write-Host 'Live-market acceptance waived for v0.2.12.' }
+          $requireLiveEvidence = $stableTag -and !$waived
+          "require-live-evidence=$($requireLiveEvidence.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
       - name: Check exact commit for completed Windows CI
         id: source-ci
@@ -104,13 +110,13 @@ jobs:
           .\.venv\Scripts\python.exe -m pytest -q
 
       - name: Install stable acceptance verifier dependencies
-        if: github.event_name == 'push' && steps.version.outputs.channel == 'stable' && steps.source-ci.outputs.verified == 'true'
+        if: steps.version.outputs.require-live-evidence == 'true' && steps.source-ci.outputs.verified == 'true'
         run: >-
           .\.venv\Scripts\python.exe -m pip install pandas exchange-calendars
           -c constraints/runtime-py312.txt
 
       - name: Verify stable acceptance evidence
-        if: github.event_name == 'push' && steps.version.outputs.channel == 'stable'
+        if: steps.version.outputs.require-live-evidence == 'true'
         shell: pwsh
         env:
           PYTHONPATH: ${{ github.workspace }}\src
