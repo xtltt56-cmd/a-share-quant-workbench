@@ -173,7 +173,7 @@ jobs:
         run: |
           $productName = (Get-Content -LiteralPath VERSION.json -Raw -Encoding UTF8 | ConvertFrom-Json).product_name
           $packages = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'qw-release') -File | ForEach-Object FullName)
-          $flags = if ($env:WORKBENCH_RELEASE_CHANNEL -eq 'preview') { @('--prerelease', '--latest=false') } else { @('--latest') }
+          [string[]]$flags = if ($env:WORKBENCH_RELEASE_CHANNEL -eq 'preview') { @('--prerelease', '--latest=false') } else { @('--latest') }
           $title = "$productName $env:GITHUB_REF_NAME"
           gh release create $env:GITHUB_REF_NAME @packages @flags `
             --repo $env:GITHUB_REPOSITORY `
