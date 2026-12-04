@@ -17,6 +17,14 @@ from a_share_quant.data.normalization import (
 )
 
 
+def published_parquet_files(directory: Path) -> list[Path]:
+    """Only completed writes are visible to lake readers after an interrupted refresh."""
+    return sorted(
+        path for path in directory.glob("*.parquet")
+        if path.is_file() and not path.name.endswith(".tmp.parquet")
+    )
+
+
 class MarketDataStore:
     """Local data lake with idempotent writes and an auditable ingestion manifest."""
 
@@ -178,7 +186,7 @@ class MarketDataStore:
         return result
 
     def read_instruments(self, *, as_of: date | None = None) -> pd.DataFrame:
-        paths = sorted(self.instrument_dir.glob("*.parquet"))
+        paths = published_parquet_files(self.instrument_dir)
         if not paths:
             return pd.DataFrame(columns=list(CANONICAL_INSTRUMENT_COLUMNS))
         query = "SELECT * FROM read_parquet(?)"

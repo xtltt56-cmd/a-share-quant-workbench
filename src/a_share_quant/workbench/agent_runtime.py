@@ -33,7 +33,8 @@ from a_share_quant.workbench.agent_config import (
 )
 from a_share_quant.workbench.agent_credentials import AgentCredentials
 from a_share_quant.workbench.agent_provider import TOOLS, SDKProvider, tool_arguments
-from a_share_quant.workbench.context_tools import WorkbenchContextTools
+from a_share_quant.workbench.context_tools import ForeignContextTools, WorkbenchContextTools
+from a_share_quant.workbench.foreign_markets import MARKET_META, ForeignMarkets
 
 PROMPT_VERSION = "readonly-public-zh-v6"
 ACTIVE = {"QUEUED", "RUNNING", "CANCELLING"}
@@ -197,6 +198,7 @@ class AgentRuntime:
                  provider_factory: Callable[[AgentRuntimeConfig], Any] = SDKProvider,
                  clock: Callable[[], datetime] = _shanghai_now) -> None:
         self.tools = tools
+        self.foreign: ForeignMarkets | None = None
         self.provider_factory = provider_factory
         self.clock = clock
         self._pricing = load_cloud_pricing()
@@ -396,16 +398,33 @@ class AgentRuntime:
     def _key(self) -> str | None:
         return self.credentials.get()
 
-    def start(self, symbol: str, question: str, *, web_research: bool = True) -> dict[str, Any]:
-        symbol = normalize_symbol(symbol)
-        if question not in QUESTIONS or type(web_research) is not bool:
+    def start(self, symbol: str, question: str, *, web_research: bool = True,
+              market: str = "CN", listing_id: str = "") -> dict[str, Any]:
+        if not all(isinstance(value, str) for value in (symbol, market, listing_id)):
+            raise ValueError("AGENT_STOCK_SCOPE_REJECTED")
+        if (not isinstance(question, str) or question not in QUESTIONS
+            or type(web_research) is not bool):
             raise ValueError("AGENT_QUESTION_REJECTED")
+        if market == "CN" and not listing_id:
+            symbol = normalize_symbol(symbol)
+        elif self.foreign is not None and market in MARKET_META:
+            security = self.foreign.security(market, symbol, listing_id, request_history=False)
+            if not security["active"]:
+                raise ValueError("AGENT_STOCK_SCOPE_REJECTED")
+            symbol, listing_id = security["symbol"], security["listing_id"]
+            web_research = web_research and self.foreign.allow_network
+        else:
+            raise ValueError("AGENT_STOCK_SCOPE_REJECTED")
         web_research = web_research and question == "research"
         with self.lock:
             if self.active_id is not None:
                 job = self.jobs[self.active_id]
-                if (job["symbol"] == symbol and job["question"] == question
-                    and job.get("web_research", False) == web_research):
+                if (
+                    job["symbol"] == symbol and job["question"] == question
+                    and job.get("market", "CN") == market
+                    and job.get("listing_id", "") == listing_id
+                    and job.get("web_research", False) == web_research
+                ):
                     return copy.deepcopy(job)
                 raise RuntimeError("BUSY")
             if self.closed or self.status()["status"] != "READY":
@@ -423,6 +442,10 @@ class AgentRuntime:
                    "created_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(),
                    "trace": [], "model_requests": 0, "result": None,
                    "cost_usd": None, "cost_cny": None, "cost_status": "NOT_CALLED"}
+            if market != "CN":
+                job.update(market=market, listing_id=listing_id)
+                self.foreign.security(market, symbol, listing_id)
+                self.foreign.announcement_check(market, symbol, listing_id)
             self.jobs[task_id] = job
             self.active_id = task_id
             while len(self.jobs) > 16:
@@ -431,11 +454,18 @@ class AgentRuntime:
             self.thread.start()
             return copy.deepcopy(job)
 
+    def _context(self, job: dict) -> WorkbenchContextTools | ForeignContextTools:
+        if job.get("market") in MARKET_META and self.foreign is not None:
+            return ForeignContextTools(
+                self.foreign, job["market"], job["symbol"], job["listing_id"],
+            )
+        return self.tools
+
     def task(self, task_id: str) -> dict[str, Any]:
         with self.lock:
             job = copy.deepcopy(self.jobs[task_id])
         if job["status"] == "SUCCEEDED":
-            gateway = ReadonlyAgentTools(self.tools, job["symbol"])
+            gateway = ReadonlyAgentTools(self._context(job), job["symbol"])
             current = gateway.call("get_stock_context", {"symbol": job["symbol"]})
             health_ids = {item["evidence_id"] for item in job["trace"]
                           if item["tool"] == "get_workflow_health"}
@@ -528,7 +558,7 @@ class AgentRuntime:
         if job["question"] == "research":
             cfg = cfg.model_copy(update={"max_output_tokens": 2048, "max_context_bytes": 32768})
         gateway = ReadonlyAgentTools(
-            self.tools, job["symbol"], stop_event=self.stop_event,
+            self._context(job), job["symbol"], stop_event=self.stop_event,
             allow_web=job["web_research"],
             config=AgentPreparationConfig(max_tool_calls=cfg.max_tool_calls,
                                           deadline_seconds=cfg.deadline_seconds,
@@ -747,6 +777,8 @@ def _model_evidence(stock: dict[str, Any]) -> dict[str, Any]:
         "symbol", "name", "input_cutoff", "expected_session", "daily_status",
         "blocking_reasons", "source", "supporting_facts", "evidence_id",
     )}
+    if "market" in stock:
+        result.update(market=stock["market"], currency=stock["currency"])
     for section, keys in {
         "candidate": ("symbol", "strategy_version"),
         "quote": ("quote_timestamp", "data_quality"),

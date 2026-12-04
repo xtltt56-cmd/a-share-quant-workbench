@@ -8,7 +8,7 @@ import pytest
 
 from a_share_quant.account.foreign_ledger import account_snapshot, prepare_event
 from a_share_quant.data.providers.foreign_daily import SINA_US_SOURCE
-from a_share_quant.market.foreign_sessions import market_session
+from a_share_quant.market.foreign_sessions import market_session, schedule
 from a_share_quant.workbench.app import create_server
 from a_share_quant.workbench.foreign_markets import UNIVERSES, ForeignMarkets, _ranking
 
@@ -27,6 +27,23 @@ def test_exchange_sessions(market, when, status, cutoff, following):
     assert (session, str(date), str(next_date)) == (status, cutoff, following)
 
 
+def test_official_2027_hk_holidays_and_us_early_close_schedule():
+    hk = schedule("HK", 2027)
+    for day in (
+        "2027-01-01", "2027-02-08", "2027-02-09", "2027-03-26",
+        "2027-03-29", "2027-04-05", "2027-05-13", "2027-06-09",
+        "2027-07-01", "2027-09-16", "2027-10-01", "2027-10-08",
+        "2027-12-27",
+    ):
+        assert day not in hk.index
+    for day in ("2027-02-05", "2027-12-24", "2027-12-31"):
+        assert hk.loc[day, "close"].tz_convert("Asia/Hong_Kong").hour == 12
+
+    us = schedule("US", 2027)
+    assert us.loc["2027-11-26", "close"].tz_convert("America/New_York").hour == 13
+    assert us.loc["2027-07-02", "close"].tz_convert("America/New_York").hour == 16
+
+
 def test_ranking_requires_consecutive_sessions_and_uses_adjusted_prices():
     _, _, _, schedule = market_session("HK", datetime.fromisoformat("2026-11-24T08:30:00+00:00"))
     days = [str(x.date()) for x in schedule.loc[:"2026-11-24"].index[-61:]]
@@ -37,6 +54,10 @@ def test_ranking_requires_consecutive_sessions_and_uses_adjusted_prices():
     assert [row["symbol"] for row in ranked] == ["00700"]
     assert ranked[0]["ret60"] == pytest.approx(0.6)
     assert ranked[0]["close"] == 300
+    evidence = ranked[0]["score_explanation"]
+    assert evidence["population"] == evidence["population_rank"] == 1
+    assert [row["weight"] for row in evidence["factors"]] == [0.45, 0.35, 0.20]
+    assert sum(row["contribution"] for row in evidence["factors"]) == ranked[0]["score"]
 
 
 def test_market_endpoints_and_favorites_are_scoped(tmp_path, monkeypatch):
@@ -71,6 +92,35 @@ def test_market_endpoints_and_favorites_are_scoped(tmp_path, monkeypatch):
             call("/favorite?market=HK", {"symbol": "00700", "action": "remove"})
         assert denied.value.code == 403
         assert ForeignMarkets(tmp_path, allow_network=False).state("HK")["favorites"]
+        csv = ("external_id,action,date,symbol,quantity,price,fee,amount\n"
+               "deposit-1,deposit,2026-11-20,,,,,1000\n"
+               "purchase-1,buy,2026-11-20,AAPL,2,100,2,\n")
+        preview = call("/ledger-import-preview?market=US", {"csv": csv}, headers=write)
+        assert preview["added"] == 2 and preview["account"]["cash"] == "798.00"
+        assert call("/account?market=US")["cash"] == "0.00"
+        with pytest.raises(HTTPError) as stale:
+            call("/ledger-import-confirm?market=US",
+                 {"csv": csv, "token": "a" * 64}, headers=write)
+        assert stale.value.code == 400
+        payload = {"csv": csv, "token": preview["token"]}
+        assert call("/ledger-import-confirm?market=US", payload, headers=write)["added"] == 2
+        assert call("/ledger-import-confirm?market=US", payload, headers=write)["duplicates"] == 2
+        fill = call("/account?market=US")["history"][0]
+        correction = {
+            "event_id": fill["id"], "reason": "按券商结单核对实际费用",
+            "values": {"quantity": "2", "price": "100", "fee": "3"},
+        }
+        correction_preview = call("/ledger-correction-preview?market=US", correction, headers=write)
+        assert correction_preview["account"]["cash"] == "797.00"
+        assert call("/account?market=US")["cash"] == "798.00"
+        correction["token"] = correction_preview["token"]
+        corrected = call("/ledger-correction-confirm?market=US", correction, headers=write)
+        assert corrected["history"][0]["fee"] == "3.00"
+        assert corrected["history"][0]["correction"]["reason"] == correction["reason"]
+        underlying = service._load("US", "ledger", 1024 * 1024)
+        assert underlying["events"][-1]["fee"] == "2.00"
+        assert len(underlying["corrections"]) == 1
+        assert call("/account?market=HK")["cash"] == "0.00"
     finally:
         server.shutdown()
         server.server_close()

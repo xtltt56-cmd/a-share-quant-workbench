@@ -1095,13 +1095,31 @@ def _derived_market_lake_outcome(
         compounded_return = float((1.0 + changes / 100.0).prod() - 1.0)
         reference = float(prediction.guidance_price_bands["reference"][0])
         raw_return = close / reference - 1.0
+        version = f"market-lake:{data_version}"
         if abs(compounded_return - raw_return) > 0.001:
-            raise _Blocked("OUTCOME_ADJUSTMENT_CONFLICT")
+            from a_share_quant.runtime.cash_dividend_evidence import (
+                VERSION as CASH_DIVIDEND_VERSION,
+            )
+            from a_share_quant.runtime.cash_dividend_evidence import reconcile_dividend_horizon
+
+            frozen_rows = frame.loc[parsed_dates == prediction.as_of, "close"]
+            if len(frozen_rows) != 1 or abs(float(frozen_rows.iloc[0]) - reference) > 0.0001:
+                raise _Blocked("OUTCOME_ADJUSTMENT_CONFLICT")
+            try:
+                action_digest = reconcile_dividend_horizon(
+                    policy, symbol=prediction.symbol, as_of=prediction.as_of,
+                    maturity=prediction.maturity_date, reference=reference, horizon=horizon_rows,
+                    dates=pd.to_datetime(horizon_rows["date"]).dt.date.tolist(), now=now,
+                )
+            except (KeyError, OSError, TypeError, ValueError, RuntimeError, ArithmeticError):
+                raise _Blocked("OUTCOME_ADJUSTMENT_CONFLICT") from None
+            digest = hashlib.sha256(f"{digest}:{action_digest}".encode("ascii")).hexdigest()
+            version = f"{version}:{CASH_DIVIDEND_VERSION}"
         return _outcome_observation(
             prediction,
             now,
             price=close,
-            data_version=f"market-lake:{data_version}",
+            data_version=version,
             data_sha256=digest,
             realized_return=compounded_return,
         )

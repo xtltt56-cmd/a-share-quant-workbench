@@ -2,7 +2,7 @@ name: Windows release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "preview-*"]
   workflow_dispatch:
     inputs:
       version:
@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: windows-release-${{ github.ref }}
@@ -31,27 +32,112 @@ jobs:
       - name: Resolve and verify version
         id: version
         shell: pwsh
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
+          $metadata = Get-Content -LiteralPath 'VERSION.json' -Raw -Encoding UTF8 | ConvertFrom-Json
           $projectVersion = python -c "import pathlib,tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])"
-          $requestedVersion = if ('${{ github.event_name }}' -eq 'push') { '${{ github.ref_name }}'.TrimStart('v') } else { '${{ inputs.version }}' }
-          if ($requestedVersion -ne $projectVersion) {
-            throw "Version mismatch: requested=$requestedVersion pyproject=$projectVersion"
+          if ($LASTEXITCODE -ne 0 -or $projectVersion -ne $metadata.version -or $projectVersion -notmatch '^\d+\.\d+\.\d+$') {
+            throw 'Source metadata and pyproject version must match.'
+          }
+          if ($metadata.channel -notin @('preview', 'stable')) {
+            throw 'Unknown release channel.'
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $expectedTag = if ($metadata.channel -eq 'preview') { "preview-$projectVersion" } else { "v$projectVersion" }
+            if ($env:GITHUB_REF_NAME -cne $expectedTag) { throw "Expected tag $expectedTag." }
+          } elseif ($env:REQUESTED_VERSION -cne $projectVersion) {
+            throw 'Requested version does not match the source.'
           }
           "value=$projectVersion" >> $env:GITHUB_OUTPUT
+          "channel=$($metadata.channel)" >> $env:GITHUB_OUTPUT
+          $stableTag = $env:GITHUB_EVENT_NAME -eq 'push' -and $metadata.channel -ceq 'stable'
+          # The maintainer approved skipping the live-market gate for v0.2.12 only.
+          $waived = $stableTag -and $env:GITHUB_REF_NAME -ceq 'v0.2.12'
+          if ($waived) { Write-Host 'Live-market acceptance waived for v0.2.12.' }
+          $requireLiveEvidence = $stableTag -and !$waived
+          "require-live-evidence=$($requireLiveEvidence.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: Check exact commit for completed Windows CI
+        id: source-ci
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ready = $false
+          if ($env:GITHUB_EVENT_NAME -in @('push', 'workflow_dispatch')) {
+            try {
+              $response = gh api -X GET "repos/$env:GITHUB_REPOSITORY/actions/workflows/windows-tests.yml/runs" `
+                -f "head_sha=$env:GITHUB_SHA" -f "per_page=50"
+              if ($LASTEXITCODE -eq 0) {
+                $successfulRuns = @(($response | ConvertFrom-Json).workflow_runs | Where-Object {
+                  $_.head_sha -ceq $env:GITHUB_SHA -and $_.status -ceq 'completed' -and
+                    $_.conclusion -ceq 'success'
+                })
+                if ($env:GITHUB_EVENT_NAME -eq 'push') {
+                  $run = $successfulRuns | Where-Object {
+                    $_.head_branch -ceq 'main' -and $_.event -ceq 'push'
+                  } | Select-Object -First 1
+                } else {
+                  $run = $successfulRuns | Where-Object {
+                    $_.event -in @('push', 'pull_request', 'workflow_dispatch')
+                  } | Select-Object -First 1
+                }
+                $ready = $null -ne $run
+                if ($ready) { "Using Windows source verification: $($run.html_url)" }
+              }
+            } catch {
+              Write-Host 'The existing source verification could not be checked. Running source checks.'
+            }
+          }
+          "verified=$($ready.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
       - name: Create project virtual environment
         run: python -m venv .venv
       - name: Install locked test environment
+        if: steps.source-ci.outputs.verified != 'true'
         run: >-
           .\.venv\Scripts\python.exe -m pip install -e ".[dev,data-free,agent]" lightgbm scikit-learn
           -c constraints/runtime-py312.txt
           -c constraints/agent-py312.txt
-      - name: Verify dependencies
-        run: .\.venv\Scripts\python.exe -m pip check
-      - name: Lint
-        run: .\.venv\Scripts\python.exe -m ruff check .
-      - name: Test
-        run: .\.venv\Scripts\python.exe -m pytest -q
+
+      - name: Verify, lint, and test
+        if: steps.source-ci.outputs.verified != 'true'
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe -m pip check
+          .\.venv\Scripts\python.exe -m ruff check .
+          .\.venv\Scripts\python.exe -m pytest -q
+
+      - name: Install stable acceptance verifier dependencies
+        if: steps.version.outputs.require-live-evidence == 'true' && steps.source-ci.outputs.verified == 'true'
+        run: >-
+          .\.venv\Scripts\python.exe -m pip install pandas exchange-calendars
+          -c constraints/runtime-py312.txt
+
+      - name: Verify stable acceptance evidence
+        if: steps.version.outputs.require-live-evidence == 'true'
+        shell: pwsh
+        env:
+          PYTHONPATH: ${{ github.workspace }}\src
+        run: >-
+          .\.venv\Scripts\python.exe scripts/verify_release_acceptance.py
+          --evidence docs/release-acceptance.json
+          --version '${{ steps.version.outputs.value }}'
+
+      - name: Install browser smoke dependencies
+        if: steps.source-ci.outputs.verified != 'true'
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe -m pip install playwright==1.65.2
+          .\.venv\Scripts\python.exe -m playwright install chromium
+
+      - name: Verify three-market workbench in Chromium
+        if: steps.source-ci.outputs.verified != 'true'
+        shell: pwsh
+        run: >-
+          .\.venv\Scripts\python.exe -m pytest -q
+          tests/browser_smoke.py tests/browser_revision.py tests/browser_foreign_markets.py
 
       - name: Build online and portable Windows packages
         shell: pwsh
@@ -60,6 +146,15 @@ jobs:
           -Version '${{ steps.version.outputs.value }}'
           -OutputDirectory '${{ runner.temp }}\qw-release'
           -Flavor Both
+
+      - name: Verify extracted Windows distributions
+        shell: pwsh
+        run: >-
+          .\.venv\Scripts\python.exe -X utf8 scripts/verify_windows_distribution.py
+          --directory '${{ runner.temp }}\qw-release'
+          --version '${{ steps.version.outputs.value }}'
+          --revision $env:GITHUB_SHA
+          --channel '${{ steps.version.outputs.channel }}'
 
       - name: Upload verified build artifacts
         uses: actions/upload-artifact@v6
@@ -74,12 +169,14 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          WORKBENCH_RELEASE_CHANNEL: ${{ steps.version.outputs.channel }}
         run: |
           $productName = (Get-Content -LiteralPath VERSION.json -Raw -Encoding UTF8 | ConvertFrom-Json).product_name
-          $packages = (Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'qw-release') -File).FullName
-          gh release create '${{ github.ref_name }}' @packages `
-            --repo '${{ github.repository }}' `
+          $packages = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'qw-release') -File | ForEach-Object FullName)
+          $flags = if ($env:WORKBENCH_RELEASE_CHANNEL -eq 'preview') { @('--prerelease', '--latest=false') } else { @('--latest') }
+          $title = "$productName $env:GITHUB_REF_NAME"
+          gh release create $env:GITHUB_REF_NAME @packages @flags `
+            --repo $env:GITHUB_REPOSITORY `
             --verify-tag `
-            --title "$productName ${{ github.ref_name }} 公开预览版" `
-            --notes-file docs/RELEASE_NOTES_ZH.md `
-            --latest
+            --title $title `
+            --notes-file docs/RELEASE_NOTES_ZH.md

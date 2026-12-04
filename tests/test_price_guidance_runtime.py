@@ -184,4 +184,4 @@ def test_default_calendar_fails_closed_outside_published_year() -> None:
     calendar = AShareTradingCalendar()
 
     with pytest.raises(ValueError, match="published"):
-        calendar.next_session(date(2026, 12, 31))
+        calendar.next_session(date(2027, 12, 31))

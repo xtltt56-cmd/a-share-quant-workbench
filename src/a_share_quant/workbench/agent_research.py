@@ -10,14 +10,15 @@ from typing import Any
 from a_share_quant.workbench.stock_history import load_history
 
 
-def build_research(context: dict[str, Any]) -> dict[str, Any]:
+def build_research(context: dict[str, Any], *, history: dict | None = None) -> dict[str, Any]:
     cutoff = min(value for value in (context.get("input_cutoff"),
                                     context.get("expected_session"),
                                     context["observed_at"][:10]) if value)
     metrics, observations, missing = {}, [], []
     source, version, bars = None, None, []
     try:
-        history = load_history(context["symbol"], "252")
+        if history is None:
+            history = load_history(context["symbol"], "252")
         source, version = history.get("source"), history.get("data_version")
         for row in history["bars"]:
             date.fromisoformat(row["date"])

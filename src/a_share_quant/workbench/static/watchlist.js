@@ -1,4 +1,5 @@
 (() => {
+  if (selectedMarket !== "CN") return;
   const dialog = $("security-search-dialog");
   const input = $("security-query");
   const results = $("security-results");

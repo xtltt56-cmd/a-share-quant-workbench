@@ -60,6 +60,12 @@ def test_market_switch_keeps_research_and_ledgers_isolated(tmp_path):
         "symbol": "01093", "name": "石藥集團", "exchange": "XHKG", "currency": "HKD",
         "listing_id": "test-outside-sample", "keys": ["石藥集團", "石药集团"],
     }
+    hk_listings.update({
+        f"{i:05d}": {
+            "symbol": f"{i:05d}", "name": f"Sample Software {i}", "exchange": "XHKG",
+            "currency": "HKD", "listing_id": f"browse-{i}", "keys": ["sample software"],
+        } for i in range(150, 185)
+    })
     service._save("HK", "catalog", {
         "rows": hk_listings, "archived": {}, "updated_at": now.isoformat(),
         "as_of": service.state("HK")["as_of"],
@@ -92,11 +98,19 @@ def test_market_switch_keeps_research_and_ledgers_isolated(tmp_path):
             expect(page.locator("#security-results")).to_contain_text("已添加")
             page.locator("#security-results [data-foreign-symbol]").click()
             expect(page.locator("#foreign-stock-chart canvas").first).to_be_visible()
+            page.get_by_text("查看研究评分依据", exact=True).click()
+            expect(page.locator("#foreign-stock-score")).to_contain_text("45%")
+            expect(page.locator("#foreign-stock-score")).to_contain_text("样本排名")
             board_lot = service.security("HK", "00700")["board_lot"]
             expect(page.locator("#foreign-stock-note")).to_contain_text(f"每手 {board_lot} 股")
             page.locator("#close-foreign-stock").click()
 
             page.locator("#open-security-search").click()
+            page.locator("#security-query").fill("Sample Software")
+            expect(page.locator("#foreign-search-page")).to_have_text("1 / 2")
+            page.get_by_role("button", name="下一页").click()
+            expect(page.locator("#foreign-search-page")).to_have_text("2 / 2")
+            expect(page.locator("#security-results tbody tr")).to_have_count(5)
             page.locator("#security-query").fill("石药集团")
             page.locator('#security-results [data-foreign-add="01093"]').click()
             expect(page.locator("#security-results")).to_contain_text("已添加")
@@ -134,6 +148,23 @@ def test_market_switch_keeps_research_and_ledgers_isolated(tmp_path):
             expect(page.locator("#foreign-account-summary")).to_contain_text("65,900.20 HKD")
             us.locator('[data-page="holdings"]').click()
             expect(us.locator("#foreign-account-summary")).to_contain_text("0.00 USD")
+            csv = ("external_id,action,date,symbol,quantity,price,fee,amount\n"
+                   f"cash-wire,deposit,{service.state('US')['as_of']},,,,,500\n")
+            us.locator('#foreign-ledger-import input[name="file"]').set_input_files({
+                "name": "fills.csv", "mimeType": "text/csv", "buffer": csv.encode(),
+            })
+            us.get_by_role("button", name="预览 CSV").click()
+            expect(us.locator("#foreign-ledger-import-status")).to_contain_text("新增 1 笔")
+            us.get_by_role("button", name="确认导入").click()
+            expect(us.locator("#foreign-account-summary")).to_contain_text("500.00 USD")
+            us.get_by_role("button", name="更正记录").click()
+            revise = us.locator("#foreign-correction-form")
+            revise.locator('[name="amount"]').fill("550")
+            revise.locator('[name="reason"]').fill("核对原始入金")
+            revise.get_by_role("button", name="预览更正").click()
+            expect(us.locator("#foreign-correction-status")).to_contain_text("550.00 USD")
+            revise.get_by_role("button", name="确认更正").click()
+            expect(us.locator("#foreign-account-summary")).to_contain_text("550.00 USD")
             page.set_viewport_size({"width": 390, "height": 844})
             expect(page.locator("#market-switch")).to_be_visible()
             page.locator("#market-switch").select_option("CN")

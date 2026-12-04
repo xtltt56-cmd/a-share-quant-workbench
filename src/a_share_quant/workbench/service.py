@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import threading
 import time
@@ -11,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from a_share_quant import __version__
 from a_share_quant.advisory.price_contracts import GuidanceState, PriceGuidancePlan
 from a_share_quant.advisory.price_overlay import PriceGuidanceOverlay
 from a_share_quant.analysis.breadth import calculate_market_breadth
@@ -253,11 +255,12 @@ class WorkbenchService:
         )
         if self._cached_snapshot is not None:
             self._apply_cached_state(now=self.clock(), error=self._cache_error or "CACHED_DATA")
+        self._session_resolver = resolver or SessionResolver()
         self.scheduler = (
             RealTimeScheduler(
                 provider=self._provider,
                 store=self.store,
-                resolver=resolver,
+                resolver=self._session_resolver,
                 symbols=tuple(symbols),
                 priority_symbols=self._priority_symbols,
                 expected_symbols=self._priority_symbols,
@@ -387,6 +390,10 @@ class WorkbenchService:
             expected = calendar.latest_completed_session(now).isoformat()
         except CalendarUnavailableError:
             calendar_error = "CALENDAR_UNAVAILABLE"
+        try:
+            market_session = self._session_resolver.resolve(now).value
+        except CalendarUnavailableError:
+            market_session = "UNKNOWN"
         latest = state.get("latest_quote_at")
         age = ((now - datetime.fromisoformat(latest)).total_seconds() if latest else None)
         realtime_ready = bool(
@@ -395,9 +402,10 @@ class WorkbenchService:
             and age is not None and 0 <= age <= self.live_quality_gate.stale_after_seconds
         )
         priority = tuple(self._priority_symbols)
-        fresh_priority = sum(
-            self.validated_quote(symbol) is not None for symbol in priority
-        ) if self.allow_network and state["evidence_mode"] == "REAL_MARKET" else 0
+        priority_quotes = [
+            quote for symbol in priority
+            if (quote := self.validated_quote(symbol, include_source=True)) is not None
+        ] if self.allow_network and state["evidence_mode"] == "REAL_MARKET" else []
         refresh = {"status": "NOT_ENABLED", "notice_zh": "当前未启用日线后台网络刷新。"}
         if self._eod_status_provider is not None:
             refresh = self._eod_status_provider()
@@ -413,6 +421,7 @@ class WorkbenchService:
         )
         return {
             "schema_version": 1, "observed_at": now.isoformat(),
+            "runtime_version": __version__,
             "mode": "MANUAL_ASSISTANCE", "process_ready": True,
             "status": "OK" if core_ready else "NEEDS_ATTENTION",
             "paper_only": True, "live_trading_enabled": False,
@@ -424,8 +433,14 @@ class WorkbenchService:
                     ),
                     "ready": realtime_ready, "source": state["active_source"],
                     "quote_timestamp": latest, "data_age_seconds": age,
-                    "session": state["session"], "error_code": state["last_error"],
-                    "priority_required": len(priority), "priority_fresh": fresh_priority,
+                    "session": market_session, "scheduler_session": state["session"],
+                    "error_code": state["last_error"],
+                    "priority_cohort": hashlib.sha256(
+                        ",".join(sorted(priority)).encode("ascii")
+                    ).hexdigest(),
+                    "maximum_age_seconds": self.live_quality_gate.stale_after_seconds,
+                    "priority_required": len(priority), "priority_fresh": len(priority_quotes),
+                    "priority_sources": sorted({q["source"] for q in priority_quotes}),
                     "priority_request_ms": getattr(self.scheduler, "priority_request_ms", None),
                     "full_market_request_ms": getattr(
                         self.scheduler, "full_market_request_ms", None
@@ -452,6 +467,7 @@ class WorkbenchService:
 
     def validated_quote(
         self, symbol: str, *, snapshot: dict[str, Any] | None = None,
+        include_source: bool = False,
     ) -> dict[str, Any] | None:
         symbol = normalize_symbol(symbol)
         if snapshot is None:
@@ -478,6 +494,7 @@ class WorkbenchService:
             "current_price": payload["last"],
             "quote_timestamp": timestamp,
             "data_quality": payload["quality_flag"],
+            **({"source": payload["source"]} if include_source else {}),
         }
 
     def publish_official_daily(
@@ -1231,6 +1248,8 @@ def _official_signal_payload(
         "symbol": signal.symbol,
         "name": signal.name,
         "normalized_score": signal.normalized_score,
+        "score_explanation": (signal.score_explanation.to_dict()
+                              if signal.score_explanation else None),
         "strategy_version": signal.strategy_version,
         "model_version": signal.model_version,
         "feature_version": signal.feature_version,

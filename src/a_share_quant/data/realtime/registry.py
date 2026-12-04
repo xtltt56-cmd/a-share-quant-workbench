@@ -91,6 +91,7 @@ def build_default_registry(
 
     from a_share_quant.data.realtime.akshare import AKShareRealTimeProvider
     from a_share_quant.data.realtime.rqdata import RQDataRealTimeProvider
+    from a_share_quant.data.realtime.tencent import get_tencent_priority_quotes
     from a_share_quant.data.realtime.tushare import TushareRealTimeProvider
 
     factories: dict[str, ProviderFactory] = {
@@ -101,6 +102,7 @@ def build_default_registry(
         ),
         "tushare": lambda: TushareRealTimeProvider(token=os.getenv("TUSHARE_TOKEN")),
         "akshare": lambda: AKShareRealTimeProvider(
+            priority_batch_fetcher=get_tencent_priority_quotes,
             market_snapshot_timeout_seconds=_environment_positive_float(
                 "A_SHARE_QUANT_AKSHARE_MARKET_SNAPSHOT_TIMEOUT_SECONDS",
                 default=30.0,

@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -6,6 +7,7 @@ import pytest
 
 from a_share_quant.runtime.official_daily import load_or_generate_official_store
 from a_share_quant.signals.realtime import OfficialModelSignal
+from a_share_quant.signals.score_explanation import build_explanation
 from a_share_quant.storage.official_signal_store import OfficialSignalStore
 
 
@@ -65,6 +67,17 @@ def test_official_signal_store_persists_and_loads_after_restart(tmp_path: Path) 
     assert payload["data_mode"] == "historical"
     assert payload["operating_mode"] == "PAPER_ONLY"
     assert not list(path.parent.glob("*.tmp"))
+
+
+def test_score_factors_persist_with_the_official_signal(tmp_path: Path) -> None:
+    path = tmp_path / "official-daily.json"
+    evidence = build_explanation(
+        "example", 10, 1, {"momentum": 0.12}, {"momentum": 83.25}, {"momentum": 1.0},
+    )
+    signal = replace(_signal(), score_explanation=evidence)
+    OfficialSignalStore(path).put_signals([signal])
+
+    assert OfficialSignalStore(path).latest() == (signal,)
 
 
 def test_same_date_strategy_replaces_previous_candidate_set(tmp_path: Path) -> None:

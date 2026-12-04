@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import socket
 from datetime import datetime, time, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -45,6 +46,7 @@ from a_share_quant.workbench.advisory_context import load_advisory_context, load
 from a_share_quant.workbench.advisory_service import AdvisoryWorkbenchService
 from a_share_quant.workbench.app import run_server
 from a_share_quant.workbench.service import WorkbenchService
+from a_share_quant.workbench.workspace_backup import WorkspaceBackup
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -264,6 +266,23 @@ def main(argv: list[str] | None = None) -> int:
         research_checkpoint_path = _inside(repo_root, args.research_checkpoint)
         storage_policy = ProjectStoragePolicy(repo_root)
         network_enabled = bool(args.network and not args.offline)
+        ledger_path = _operator_path(repo_root, args.advisory_ledger)
+        DailyBundleTransaction(repo_root, official_signal_path, price_guidance_path).recover()
+        backup = WorkspaceBackup(repo_root, {
+            "account-ledger.jsonl": ledger_path,
+            "account-ledger.jsonl.initialization.json":
+                ledger_path.with_name(ledger_path.name + ".initialization.json"),
+            "imported-account-snapshot.json": account_snapshot_path,
+            "official-daily.json": official_signal_path,
+            "price-guidance.json": price_guidance_path,
+            "research-checkpoint.json": research_checkpoint_path,
+        })
+        if backup.status()["restore"].get("status") == "QUEUED":
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener_probe:
+                listener_probe.settimeout(0.5)
+                if listener_probe.connect_ex(("127.0.0.1", args.port)) == 0:
+                    raise SystemExit("恢复前请先安全退出已有工作台。")
+            backup.apply_queued()
         research_supervisor = ResearchJobSupervisor(
             research_checkpoint_path.parent,
             storage_policy=storage_policy,
@@ -272,7 +291,6 @@ def main(argv: list[str] | None = None) -> int:
         governance = EvolutionRegistry(
             state_path=repo_root / ".runtime" / "research" / "evolution-registry.json"
         )
-        DailyBundleTransaction(repo_root, official_signal_path, price_guidance_path).recover()
         official_signal_store = OfficialSignalStore(official_signal_path)
         price_guidance_store = PriceGuidanceStore(price_guidance_path)
         known_instruments = _load_default_instrument_map()
@@ -285,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         advisory_service = AdvisoryWorkbenchService(
             initial_cash=args.advisory_initial_cash,
-            ledger_path=args.advisory_ledger,
+            ledger_path=ledger_path,
             known_instruments=known_instruments,
             official_signal_store=official_signal_store,
             context_provider=context_provider,
@@ -302,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
             price_guidance_store=price_guidance_store,
             supervisor=research_supervisor,
             governance=governance,
+            workspace_backup=backup,
             research_context_supplier=lambda tick_now, _service: _workbench_research_context(
                 repo_root, tick_now
             ),

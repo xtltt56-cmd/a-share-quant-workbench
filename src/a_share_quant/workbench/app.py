@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import threading
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from datetime import date, datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +23,10 @@ from a_share_quant.data.realtime.cache import RealtimeQuoteCache
 from a_share_quant.research.evolution import EvolutionRegistry
 from a_share_quant.runtime.daily_bundle import DailyBundleTransaction
 from a_share_quant.runtime.daily_refresh import refresh_daily_data_if_due
-from a_share_quant.runtime.daily_refresh_worker import run_bounded_daily_refresh
+from a_share_quant.runtime.daily_refresh_worker import (
+    DailyProviderUnavailable,
+    run_bounded_daily_refresh,
+)
 from a_share_quant.runtime.eod_coordinator import EODCoordinator, EODRefreshResult
 from a_share_quant.runtime.official_daily import load_or_generate_official_store
 from a_share_quant.runtime.price_guidance import load_or_generate_price_guidance_store
@@ -39,6 +43,7 @@ from a_share_quant.workbench.security_catalog import EXCHANGES, SIX_DIGITS, Secu
 from a_share_quant.workbench.service import WorkbenchService
 from a_share_quant.workbench.watchlist import Watchlist
 from a_share_quant.workbench.watchlist_quotes import WatchlistQuotes
+from a_share_quant.workbench.workspace_backup import WorkspaceBackup
 
 _UI_ROOT = Path(__file__).with_name("static")
 _UI_ASSETS = {
@@ -46,6 +51,7 @@ _UI_ASSETS = {
     "/assets/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
     "/assets/watchlist.js": ("watchlist.js", "text/javascript; charset=utf-8"),
     "/assets/foreign-markets.js": ("foreign-markets.js", "text/javascript; charset=utf-8"),
+    "/assets/workspace-backup.js": ("workspace-backup.js", "text/javascript; charset=utf-8"),
     "/assets/agent.js": ("agent.js", "text/javascript; charset=utf-8"),
     "/assets/echarts.min.js": ("echarts.min.js", "text/javascript; charset=utf-8"),
 }
@@ -173,6 +179,8 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         )
         self.watchlist = watchlist
         self.foreign_markets = foreign_markets
+        self.workspace_backup: WorkspaceBackup | None = None
+        self.agent_runtime.foreign = foreign_markets
         self.watchlist_quotes = WatchlistQuotes(service) if watchlist is not None else None
         self._governance_previews: dict[str, tuple[str, str, str]] = {}
         super().__init__(server_address, WorkbenchRequestHandler)
@@ -217,7 +225,8 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif path in {
             "/api/foreign/state", "/api/foreign/security", "/api/foreign/quotes",
-            "/api/foreign/account", "/api/foreign/search",
+            "/api/foreign/account", "/api/foreign/search", "/api/foreign/disclosures",
+            "/api/foreign/validation",
         }:
             self._foreign_request(path)
         elif path in {"/api/securities/search", "/api/watchlist", "/api/stocks/history/status"}:
@@ -241,6 +250,8 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 self._write_json({"error": "证券代码或范围无效"}, status=HTTPStatus.BAD_REQUEST)
             except (OSError, KeyError):
                 self._write_json({"error": "本地日线暂不可用"}, status=HTTPStatus.SERVICE_UNAVAILABLE)
+        elif path == "/api/workspace-backup":
+            self._backup_request("status")
         elif path == "/api/health":
             self._write_json(self.server.service.health())
         elif path == "/api/state":
@@ -306,9 +317,20 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
         if path in {
             "/api/foreign/refresh", "/api/foreign/favorite",
             "/api/foreign/ledger-preview", "/api/foreign/ledger-record",
+            "/api/foreign/ledger-import-preview", "/api/foreign/ledger-import-confirm",
+            "/api/foreign/ledger-correction-preview",
+            "/api/foreign/ledger-correction-confirm",
             "/api/foreign/catalog-refresh", "/api/foreign/history-refresh",
+            "/api/foreign/disclosures-refresh", "/api/foreign/validation-replay",
+            "/api/foreign/settlement-preview", "/api/foreign/settlement-confirm",
         }:
             self._foreign_request(path)
+            return
+        if path in {
+            "/api/workspace-backup/export", "/api/workspace-backup/preview",
+            "/api/workspace-backup/confirm",
+        }:
+            self._backup_request(path.rsplit("/", 1)[-1])
             return
         if path == "/api/workflow/retry":
             self._discard_request_body()
@@ -367,6 +389,54 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
         self._discard_request_body()
         self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
 
+    def _backup_request(self, action: str) -> None:
+        if not self._agent_origin_valid() or (
+            self.command == "POST" and (
+                self.headers.get("X-Quant-Workbench-Request") != "workspace-backup"
+                or self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"
+            )
+        ):
+            self.close_connection = True
+            self._write_json({"notice_zh": "请求须来自本地工作台"}, status=HTTPStatus.FORBIDDEN)
+            return
+        backup = self.server.workspace_backup
+        if backup is None:
+            self.close_connection = True
+            self._write_json({"notice_zh": "本机备份服务未启用"},
+                             status=HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        try:
+            if action == "status":
+                result = backup.status()
+            else:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= size <= 1024:
+                    self.close_connection = True
+                    raise ValueError("备份请求大小无效")
+                self.connection.settimeout(3)
+                body = json.loads(self.rfile.read(size))
+                if action == "export" and body == {}:
+                    with ExitStack() as locks:
+                        advisory = self.server.advisory_service
+                        if advisory is not None:
+                            locks.enter_context(advisory._manual_buy_lock)
+                        locks.enter_context(self.server.service._state_lock)
+                        if self.server.foreign_markets is not None:
+                            for lock in self.server.foreign_markets.locks.values():
+                                locks.enter_context(lock)
+                        result = backup.export()
+                elif action == "preview" and isinstance(body, dict) and set(body) == {"archive"}:
+                    result = backup.preview(body["archive"])
+                elif (action == "confirm" and isinstance(body, dict) and set(body) == {"token"}
+                      and isinstance(body["token"], str)):
+                    result = backup.queue(body["token"])
+                else:
+                    raise ValueError("备份请求格式无效")
+            self._write_json(result)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            self._write_json({"notice_zh": "备份操作未完成，请检查归档、预览或文件权限"},
+                             status=HTTPStatus.CONFLICT)
+
     def _foreign_request(self, path: str) -> None:
         service = self.server.foreign_markets
         if service is None:
@@ -380,6 +450,8 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
             )
         ):
             self.close_connection = True
+            if self.command == "POST":
+                self._discard_request_body(maximum_bytes=8192)
             self._write_json({"notice_zh": "请求须来自本地工作台"}, status=HTTPStatus.FORBIDDEN)
             return
         query = parse_qs(urlparse(self.path).query)
@@ -395,15 +467,27 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 result = service.quotes(market)
             elif path == "/api/foreign/account":
                 result = service.account(market)
+            elif path == "/api/foreign/validation":
+                result = service.validation(market)
             elif path == "/api/foreign/search":
-                result = service.search(market, query.get("q", [""])[0])
+                result = service.search(
+                    market, query.get("q", [""])[0], page=int(query.get("page", ["1"])[0]),
+                )
+            elif path == "/api/foreign/disclosures":
+                result = service.announcement_check(
+                    market, query.get("symbol", [""])[0], query.get("listing_id", [""])[0],
+                )
             elif path == "/api/foreign/security":
                 result = service.security(
                     market, query.get("symbol", [""])[0], query.get("listing_id", [""])[0],
                 )
             else:
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 1 <= size <= 1024:
+                ledger_import = path in {
+                    "/api/foreign/ledger-import-preview", "/api/foreign/ledger-import-confirm",
+                }
+                maximum = 128 * 1024 if ledger_import else 1024
+                if not 1 <= size <= maximum:
                     self.close_connection = True
                     raise ValueError("市场操作请求大小无效")
                 self.connection.settimeout(3)
@@ -411,17 +495,35 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 if path == "/api/foreign/refresh" and body == {}:
                     service.refresh(market)
                     result = {"accepted": True}
+                elif path == "/api/foreign/validation-replay" and body == {}:
+                    result = service.validation(market, replay=True)
                 elif path == "/api/foreign/catalog-refresh" and body == {}:
                     service.refresh_catalog(market, force=True)
                     result = {"accepted": True}
+                elif (
+                    path == "/api/foreign/disclosures-refresh" and isinstance(body, dict)
+                    and set(body) == {"symbol", "listing_id"}
+                    and all(isinstance(value, str) for value in body.values())
+                ):
+                    result = service.announcement_check(
+                        market, body["symbol"], body["listing_id"], force=True,
+                    )
                 elif (
                     path == "/api/foreign/history-refresh" and isinstance(body, dict)
                     and set(body) == {"symbol", "listing_id"}
                     and all(isinstance(value, str) for value in body.values())
                 ):
                     result = service.security(market, body["symbol"], body["listing_id"], force=True)
+                elif ledger_import:
+                    result = service.import_ledger(market, body, commit=path.endswith("-confirm"))
                 elif path in {"/api/foreign/ledger-preview", "/api/foreign/ledger-record"}:
                     result = service.record(market, body, commit=path.endswith("-record"))
+                elif path in {
+                    "/api/foreign/ledger-correction-preview", "/api/foreign/ledger-correction-confirm"
+                }:
+                    result = service.revise_trade(market, body, commit=path.endswith("-confirm"))
+                elif path in {"/api/foreign/settlement-preview", "/api/foreign/settlement-confirm"}:
+                    result = service.revise_settlement(market, body, commit=path.endswith("-confirm"))
                 elif (
                     path == "/api/foreign/favorite" and isinstance(body, dict)
                     and set(body) in ({"symbol", "action"}, {"symbol", "action", "listing_id"})
@@ -437,6 +539,8 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                              status=HTTPStatus.BAD_REQUEST)
         except ValueError as exc:
             self._write_json({"notice_zh": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        except RuntimeError as exc:
+            self._write_json({"notice_zh": str(exc)}, status=HTTPStatus.CONFLICT)
         except (OSError, KeyError, TypeError):
             self._write_json({"notice_zh": "海外市场数据暂不可用"},
                              status=HTTPStatus.SERVICE_UNAVAILABLE)
@@ -593,6 +697,13 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
             ):
                 result = runtime.start(payload["symbol"], payload["question"],
                                        web_research=payload.get("web_research", True))
+            elif path == "/api/agent/start" and set(payload) == {
+                "symbol", "question", "web_research", "market", "listing_id",
+            }:
+                result = runtime.start(
+                    payload["symbol"], payload["question"], web_research=payload["web_research"],
+                    market=payload["market"], listing_id=payload["listing_id"],
+                )
             elif path == "/api/agent/cancel" and set(payload) == {"task_id"}:
                 result = runtime.cancel(payload["task_id"])
             else:
@@ -935,6 +1046,7 @@ def run_server(
     ) = None,
     research_clock: Callable[[], datetime] | None = None,
     research_tick_interval_seconds: float = 30.0,
+    workspace_backup: WorkspaceBackup | None = None,
 ) -> None:
     if official_signal_store is not None:
         official_store = official_signal_store
@@ -1032,7 +1144,7 @@ def run_server(
             )
 
         eod_coordinator = EODCoordinator(
-            refresh=refresh_eod, retry_base_seconds=60,
+            refresh=refresh_eod, retry_base_seconds=120, maximum_attempts=12,
             checkpoint_path=repo_root / ".runtime" / "workflow" / "eod-checkpoint.json",
             completion_is_valid=lambda day: completed_daily_bundle_is_valid(day, service),
         )
@@ -1068,8 +1180,12 @@ def run_server(
         port=port,
     )
     try:
+        if workspace_backup is not None:
+            server.workspace_backup = workspace_backup
         if watchlist is not None:
             watchlist.catalog.start()
+        if getattr(server, "foreign_markets", None) is not None:
+            server.foreign_markets.start()
         service.start_background()
         if eod_coordinator is not None:
             eod_coordinator.start()
@@ -1141,12 +1257,19 @@ def refresh_eod_state(
             commit=transaction.recover,
         )
     holdings = service.account_symbols()
-    summary = (
-        refresh_daily_data_if_due(root / "data", end_date=day, required_symbols=holdings)
-        if cancel_event is None else run_bounded_daily_refresh(
-            root, day, holdings, stop_event=cancel_event,
+    try:
+        summary = (
+            refresh_daily_data_if_due(root / "data", end_date=day, required_symbols=holdings)
+            if cancel_event is None else run_bounded_daily_refresh(
+                root, day, holdings, stop_event=cancel_event, timeout_seconds=300,
+            )
         )
-    )
+    except DailyProviderUnavailable as error:
+        notice = str(error)
+        service.publish_official_daily(
+            official_store.latest(), status="UPDATE_FAILED", notice_zh=notice,
+        )
+        return EODRefreshResult(False, "DAILY_SOURCE_UNAVAILABLE", notice)
     coverage = {
         "symbols_seen": summary.symbols_seen,
         "symbols_failed": summary.symbols_failed,

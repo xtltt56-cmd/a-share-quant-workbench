@@ -188,7 +188,7 @@ def test_production_session_resolver_observes_exchange_holiday():
 def test_unknown_calendar_year_does_not_crash_eod_worker():
     coordinator = EODCoordinator(
         refresh=lambda day: None,
-        clock=lambda: datetime(2027, 1, 4, 16, tzinfo=TZ),
+        clock=lambda: datetime(2028, 1, 3, 16, tzinfo=TZ),
     )
     assert coordinator.run_initial() is False
     assert coordinator.run_due() is False

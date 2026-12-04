@@ -1072,8 +1072,9 @@ def test_settle_uses_hashed_canonical_daily_lake_when_research_snapshot_is_behin
     assert outcome.status == "OK"
 
 
-def test_settle_rejects_unadjusted_lake_when_corporate_action_evidence_conflicts(
-    d_worker_root: Path, monkeypatch
+@pytest.mark.parametrize("cash_evidence", [None, "1.00", "0.20"])
+def test_lake_reconciles_only_independently_verified_dividend_evidence(
+    d_worker_root: Path, monkeypatch, cash_evidence
 ) -> None:
     now = datetime.now(timezone.utc) + timedelta(minutes=1)
     policy = ProjectStoragePolicy(d_worker_root)
@@ -1095,20 +1096,22 @@ def test_settle_rejects_unadjusted_lake_when_corporate_action_evidence_conflicts
     )
     rows = []
     for trading_date in (
+        prediction.as_of,
         date(2026, 8, 7),
         date(2026, 8, 10),
         date(2026, 8, 11),
         date(2026, 8, 12),
         date(2026, 8, 13),
     ):
+        close = 10.0 if trading_date == prediction.as_of else 9.0
         rows.append(
             {
                 "symbol": prediction.symbol,
                 "date": trading_date,
-                "open": 9.0,
-                "high": 9.1,
-                "low": 8.9,
-                "close": 9.0,
+                "open": close,
+                "high": close + 0.1,
+                "low": close - 0.1,
+                "close": close,
                 "volume": 100_000,
                 "amount": 900_000.0,
                 # Exchange return is flat while the raw close has mechanically
@@ -1121,8 +1124,24 @@ def test_settle_rejects_unadjusted_lake_when_corporate_action_evidence_conflicts
     MarketDataStore(d_worker_root / "data").write_daily_bars(pd.DataFrame(rows))
     monkeypatch.setattr(research_worker, "_current_time", lambda: now)
 
-    with pytest.raises(research_worker._Blocked, match="OUTCOME_ADJUSTMENT_CONFLICT"):
-        research_worker._derived_outcome(policy, prediction, now)
+    if cash_evidence is not None:
+        from a_share_quant.runtime.cash_dividend_evidence import register_dividends
+
+        evidence = [{
+            "symbol": prediction.symbol, "ex_date": "2026-08-07",
+            "cash_per_share": cash_evidence, "source_url": "https://www.sse.com.cn/example",
+        }]
+        first = register_dividends(policy, evidence)
+        assert register_dividends(policy, evidence) == first
+    if cash_evidence == "1.00":
+        outcome = research_worker._derived_outcome(policy, prediction, now)
+        assert outcome.realized_price == 9.0
+        assert outcome.realized_return == pytest.approx(0.0)
+        assert outcome.data_version.endswith(":sse-cash-dividends-v1")
+        assert outcome.corporate_action_ok
+    else:
+        with pytest.raises(research_worker._Blocked, match="OUTCOME_ADJUSTMENT_CONFLICT"):
+            research_worker._derived_outcome(policy, prediction, now)
 
 
 @pytest.mark.parametrize("job", ["history", "screen", "predict", "settle"])

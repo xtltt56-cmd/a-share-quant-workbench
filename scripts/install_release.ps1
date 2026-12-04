@@ -133,7 +133,7 @@ Invoke-RuntimePython -Arguments @('-m', 'pip', 'check')
 $previousPythonPath = [Environment]::GetEnvironmentVariable('PYTHONPATH', 'Process')
 try {
     $env:PYTHONPATH = Join-Path $repoRoot 'src'
-    Invoke-RuntimePython -Arguments @('-X', 'utf8', '-c', 'import a_share_quant, akshare, baostock, pandas, pyarrow; print("runtime validation passed")')
+    Invoke-RuntimePython -Arguments @('-X', 'utf8', '-c', "import a_share_quant, akshare, baostock, pandas, pyarrow; print('runtime validation passed')")
     Invoke-RuntimePython -Arguments @('-X', 'utf8', (Join-Path $repoRoot 'scripts\quant_cli.py'), '--help')
 } finally {
     if ($null -eq $previousPythonPath) {

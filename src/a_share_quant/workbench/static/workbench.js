@@ -29,6 +29,8 @@ const zh = v => labels[v] || (v ? String(v).replace("AKShare / Sina","AKShare / 
 Object.assign(labels,{PUBLIC_RISK_EXPIRED:"公告检查超过有效期",PUBLIC_RISK_FUTURE_TIMESTAMP:"公告检查时间异常",PUBLIC_RISK_REFRESH_FAILED:"公告刷新失败，旧检查不能作为通过依据",CALENDAR_UNAVAILABLE:"缺少对应年份的正式交易日历",RUNNING:"正在刷新",SUCCESS:"已完成",RETRY_EXHAUSTED:"已达到重试上限",NOT_RUN:"尚未执行",NEEDS_ATTENTION:"需要核查",OPTIONAL:"可选连接",NOT_ENABLED:"未启用",NO_VALIDATED_REALTIME_QUOTE:"暂无通过核验的实时行情",NOT_IN_CURRENT_CANDIDATES:"不在当前日选范围",OK:"正常",PERMISSION_DENIED:"文件权限不足"});
 Object.assign(labels,{DAILY_INPUT_STALE:"日线输入未达到应完成交易日",DAILY_INPUT_FUTURE:"日线输入晚于当前已完成交易日",DAILY_UPDATE_FAILED:"日线更新未成功完成",PRICE_PLAN_NOT_APPLICABLE:"价格计划不在当前适用日",baostock:"BaoStock 日线数据"});
 Object.assign(labels,{PENDING:"等待后台补齐",RECOVERED:"已恢复完整批次",STALE_DAILY_INPUT:"该股票日线尚未补齐至目标交易日",PUBLIC_RISK_CLEARANCE_REQUIRED:"既往风险需以解除证据人工核验",CHECKPOINT_REJECTED:"任务检查点校验失败",CHECKPOINT_WRITE_FAILED:"任务检查点无法保存",FUTURE_DATA:"输入日期异常",MISSING:"缺少数据"});
+Object.assign(labels,{CHECKED:"标题及类别已核验",FOREIGN_LISTING_INACTIVE:"证券已移出当前名录",
+  FOREIGN_ANNOUNCEMENT_UNVERIFIED:"公告尚未完整核验",FOREIGN_ANNOUNCEMENT_REVIEW:"公告需要人工复核"});
 const riskZh = v => v==="UNKNOWN"?"检查未完成":zh(v);
 const time = value => {if(!value)return "暂无";const d=new Date(value);return isNaN(d) ? esc(value) : d.toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});};
 const badge = (text,state="") => '<span class="badge '+(["GOOD","FRESH","READY","CONDITIONS_MET","IN_ENTRY_RANGE","CLEAR"].includes(state)?"good":["FAILED","BLOCKED","RISK","RISK_ALERT","INVALIDATED"].includes(state)?"danger":["STALE","STALE_DATA","NO_RELIABLE_GUIDANCE","WAIT","WAIT_FOR_PRICE","PRICE_TOO_HIGH","REVIEW","UNKNOWN","PARTIAL","NOT_CHECKED","UPDATE_FAILED"].includes(state)?"warning":"")+'">'+esc(zh(text))+'</span>';
@@ -44,6 +46,30 @@ let state={},account={},guidance={},governance={},modelHealth={},workflow={},act
 const prefs={get(k, fallback){try{return JSON.parse(localStorage.getItem(k))??fallback;}catch{return fallback;}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch{}}};
 const marketParam = new URLSearchParams(location.search).get("market");
 const marketPreference = marketParam || prefs.get("quant-market", "CN");
+const marketDataCoverage = {
+  CN: [
+    ["证券搜索", "本地证券名录与行情索引", "搜索范围取决于当前可读取的本地名录。"],
+    ["日线研究", "BaoStock", "按交易日校验日线。数据过期时限制当前信号。"],
+    ["盘中观察", "腾讯公开报价，兼容 AKShare 公共源", "按行情时间和优先股票覆盖率核验。失效的缓存标为过期。"],
+    ["公告风险", "巨潮资讯", "公开公告筛查。未完成和触发风险的项目进入核查。"],
+  ],
+  US: [
+    ["证券搜索", "Nasdaq Trader 免费公开名录", "搜索受支持的在册股票。更新失败时使用最近名录或内置样本。"],
+    ["日线研究", "新浪财经或 Alpaca Basic 的 SIP 历史日线", "个股按需载入日线。日选使用固定研究样本。"],
+    ["盘中观察", "Alpaca Basic 的 IEX 单交易所成交", "使用免费账户凭据，仅覆盖 IEX。缺少凭据或新鲜成交时显示降级状态。"],
+    ["公告风险", "SEC EDGAR", "已识别公司的公开申报。来源异常时提示覆盖缺口。"],
+  ],
+  HK: [
+    ["证券搜索", "港交所免费公开证券名录", "搜索受支持的在册股票。更新失败时使用最近名录或内置样本。"],
+    ["日线研究", "新浪财经港股日线", "个股按需载入日线。日选使用固定研究样本。"],
+    ["盘中观察", "新浪财经港股公开快照", "按报价时间核验自选股票。过期或缺失时显示降级状态。"],
+    ["公告风险", "披露易", "公开公告索引。无法确认完整性时保留覆盖提示。"],
+  ],
+};
+function marketDataCoverageTable(market) {
+  return '<div class="table-scroll">' + table(["功能", "免费来源", "覆盖与降级"],
+    marketDataCoverage[market].map(row => row.map(esc))) + '</div>';
+}
 const selectedMarket = ["CN", "US", "HK"].includes(marketPreference) ? marketPreference : "CN";
 $("market-switch").value = selectedMarket;
 if (marketParam) prefs.set("quant-market", selectedMarket);
@@ -65,8 +91,10 @@ function route(){
   if (page === "agent-settings") page = "system";
   if (!pageInfo[page]) page = location.pathname === "/advisory" ? "holdings" : "overview";
   const overseas = selectedMarket !== "CN";
+  document.body.classList.toggle("overseas-market", overseas);
+  const overseasSettings = overseas && location.hash === "#agent-settings";
   document.querySelectorAll("[data-view]").forEach(el => {
-    el.hidden = overseas || el.dataset.view !== page;
+    el.hidden = el.dataset.view !== page || (overseas && page !== "agent" && !overseasSettings);
   });
   document.querySelectorAll("[data-page]").forEach(el => {
     el.classList.toggle("active", el.dataset.page === page);
@@ -77,10 +105,11 @@ function route(){
   $("page-subtitle").textContent = overseas ? "" : pageInfo[page][1];
   const marketName = {CN:"A股", US:"美股", HK:"港股"}[selectedMarket];
   document.title = pageInfo[page][0] + " · " + marketName + " · " + productName;
-  $("foreign-view").hidden = !overseas;
-  document.querySelector(".agent-mode-banner").hidden = overseas;
+  $("foreign-view").hidden = !overseas || page === "agent" || overseasSettings;
+  document.querySelector(".agent-mode-banner").hidden = overseas && page !== "agent";
   if (overseas) window.renderForeignMarket?.(page);
-  if (!overseas && ["#entry", "#import-section", "#agent-settings"].includes(location.hash)) {
+  if ((!overseas && ["#entry", "#import-section", "#agent-settings"].includes(location.hash))
+      || overseasSettings) {
     $(location.hash.slice(1)).scrollIntoView({behavior:"smooth"});
   } else window.scrollTo({top:0, behavior:"instant"});
 }
@@ -101,7 +130,7 @@ function dailyPoolCaption(){
   return "本机日线池 "+total+" 只，输入达标 "+(counts.FRESH||0)+" 只"
     +(excluded.length?"，"+excluded.join("、"):"");
 }
-function renderDaily(){const query=$("daily-search").value.trim().toLowerCase();let rows=[...(state.official_daily_candidates||[])].filter(x=>(String(x.name)+x.symbol).toLowerCase().includes(query)&&(!$("daily-plan").checked||(present(x.price_guidance?.entry_lower)&&present(x.price_guidance?.entry_upper))));if($("daily-sort").value==="symbol")rows.sort((a,b)=>a.symbol.localeCompare(b.symbol));else rows.sort((a,b)=>Number(b.normalized_score)-Number(a.normalized_score));$("daily-count").textContent=rows.length+" 只候选";$("daily-description").textContent=(state.daily_data_notice_zh||"本系统策略生成的日线候选")+" · 截止 "+(state.daily_data_cutoff||"暂无")+" · "+dailyPoolCaption();$("daily-table").innerHTML=table(["股票名称 / 代码","候选分数","参考买入区间","价格指导","公告风险","信号日期","操作"],rows.map(x=>[
+function renderDaily(){const query=$("daily-search").value.trim().toLowerCase();let rows=[...(state.official_daily_candidates||[])].filter(x=>(String(x.name)+x.symbol).toLowerCase().includes(query)&&(!$("daily-plan").checked||(present(x.price_guidance?.entry_lower)&&present(x.price_guidance?.entry_upper))));if($("daily-sort").value==="symbol")rows.sort((a,b)=>a.symbol.localeCompare(b.symbol));else rows.sort((a,b)=>Number(b.normalized_score)-Number(a.normalized_score));$("daily-count").textContent=rows.length+" 只候选";$("daily-description").textContent=(state.daily_data_notice_zh||"本系统策略生成的日线候选")+" · 截止 "+(state.daily_data_cutoff||"暂无")+" · "+dailyPoolCaption();$("daily-table").innerHTML=table(["股票名称 / 代码","样本内候选分数","参考买入区间","价格指导","公告风险","信号日期","操作"],rows.map(x=>[
   stockButton(x),
   '<div class="score-line"><strong>'+number(x.normalized_score)+'</strong><span class="score-meter"><i style="width:'+Math.max(0,Math.min(100,Number(x.normalized_score)||0))+'%"></i></span></div>',
   esc(range(x.price_guidance)),
@@ -259,12 +288,37 @@ function mergedStock(symbol){
     name:catalogName||monitor.name||daily.name||holding.name||imported.name||symbol,
     price_guidance:monitor.price_guidance||daily.price_guidance};
 }
+const factorNames = {
+  money_flow:"资金流", momentum:"动量", trend:"趋势", relative_strength:"相对强弱",
+  volume_turnover:"量能与换手", quality:"质量", valuation:"估值", volatility_risk:"波动风险",
+  ret20:"20日复权涨跌", ret60:"60日复权涨跌", volatility20:"20日波动",
+};
+function scoreExplanation(row, score) {
+  const evidence = row?.score_explanation;
+  if (!evidence) return '<p class="muted">该批次暂无因子明细。</p>';
+  const labels = ["因子", "原值", "配置权重", "标准分", "贡献分"];
+  const percentFactors = ["ret20", "ret60", "volatility20"];
+  const factors = evidence.factors.map(factor => {
+    const raw = present(factor.raw) && percentFactors.includes(factor.name)
+      ? number(factor.raw * 100, 4) + "%" : number(factor.raw, 5);
+    return [
+      esc(factorNames[factor.name] || factor.name), raw,
+      number(factor.weight * 100, 0) + "%", number(factor.score), number(factor.contribution, 4),
+    ];
+  });
+  return '<p class="muted">' + esc([
+    "样本内研究分数 " + number(score),
+    "样本排名 " + evidence.population_rank + "/" + evidence.population,
+    row.model_version || evidence.method,
+    row.data_cutoff || row.as_of,
+  ].filter(Boolean).join(" · ")) + '</p><div class="table-scroll">' + table(labels, factors) + '</div>';
+}
 function renderStock(){const x=mergedStock(activeStock),g=x.price_guidance||{},risk=x.event_risk||{},events=risk.events||[];$("stock-title").textContent=x.name+" · "+activeStock;$("stock-summary").innerHTML='<button class="watch-button" id="toggle-watch">'+(window.quantWatchlist?.has(activeStock,activeSecurity?.exchange)?"★ 已加入自选":"☆ 加入自选")+'</button>'+def("最新可用行情",number(x.current_price??x.last))+def("行情时间",time(x.quote_timestamp))+def("日选信号日期",x.signal_date||"不在本期日选")+def("数据质量",zh(x.data_quality))+def("公告风险",riskZh(risk.level||"NOT_CHECKED"))+def("公告检查时间",time(risk.checked_at));$("toggle-watch").onclick=()=>window.quantWatchlist?.toggle(activeStock,activeSecurity);
 const lo=Number(g.entry_lower),hi=Number(g.entry_upper),max=Number(g.maximum_acceptable_price),invalid=Number(g.invalidation_price);let track="";if([lo,hi,max,invalid].every(Number.isFinite)&&invalid>0&&invalid<lo&&lo<=hi&&hi<=max&&max>invalid){const span=max-invalid;const current=x.current_price??x.last;const validQuote=quoteUsable(x)&&planApplies(g);track='<div class="price-track" title="从失效价到最高可接受价；蓝色为参考买入区间"><span class="price-zone" style="left:'+((lo-invalid)/span*100)+'%;width:'+((hi-lo)/span*100)+'%"></span>'+(validQuote?'<span class="price-marker" title="当前有效行情 '+number(current)+'" style="left:'+Math.max(0,Math.min(100,(Number(current)-invalid)/span*100))+'%"></span>':'')+'</div>';}
 $("price-plan").innerHTML='<h3>价格指导</h3><p>'+planStatus(x)+'</p>'+track+'<div class="plan-values"><div><small>参考买入区间</small><strong>'+esc(range(g))+'</strong></div><div><small>最高可接受价</small><strong>'+number(g.maximum_acceptable_price)+'</strong></div><div><small>失效价</small><strong>'+number(g.invalidation_price)+'</strong></div></div>'+def("适用日期",g.valid_for||g.valid_for_date||g.calculation_date||"以已有计划记录为准")+def("说明",(g.reason_codes||[]).map(zh).join("；")||(!g.entry_lower?"尚未提供可靠价格计划":"供人工核对；仍需核验当前行情与计划有效性"));
 const current=x.current_price??x.last;
 $("price-plan").innerHTML+=def("当前相对区间",!quoteUsable(x)?"行情未通过实时核验，暂不判断":!planApplies(g)?"计划不在当前适用日或缺少日期，暂不判断":!present(g.entry_lower)||!present(g.entry_upper)?"缺少参考区间":Number(current)<lo?"低于参考区间":Number(current)>hi?"高于参考区间":"位于参考区间")+def("本页成功读取",time(lastRead));
-$("stock-reasons").innerHTML='<div class="quiet-note"><h3>候选依据</h3>'+((x.reasons||[]).length?(x.reasons||[]).map(s=>'<p>'+esc(s)+'</p>').join(""):'<p>暂无已记录的候选理由</p>')+'</div><div class="quiet-note"><h3>近期公告</h3>'+(events.length?events.map(e=>'<p><a href="'+esc(e.source_url)+'" target="_blank" rel="noopener noreferrer">'+esc(e.title)+'</a> <small>'+time(e.announced_at)+' · '+esc(zh(e.level))+'</small></p>').join(""):'<p>当前检查窗口内暂无已记录公告，或公告检查尚未完成。</p>')+'</div>'+def("策略版本",x.strategy_version||"暂无");}
+$("stock-reasons").innerHTML='<div class="quiet-note"><h3>候选依据</h3>'+((x.reasons||[]).length?(x.reasons||[]).map(s=>'<p>'+esc(s)+'</p>').join(""):'<p>暂无已记录的候选理由</p>')+scoreExplanation(x,x.normalized_score)+'</div><div class="quiet-note"><h3>近期公告</h3>'+(events.length?events.map(e=>'<p><a href="'+esc(e.source_url)+'" target="_blank" rel="noopener noreferrer">'+esc(e.title)+'</a> <small>'+time(e.announced_at)+' · '+esc(zh(e.level))+'</small></p>').join(""):'<p>当前检查窗口内暂无已记录公告，或公告检查尚未完成。</p>')+'</div>'+def("策略版本",x.strategy_version||"暂无");}
 document.addEventListener("click",e=>{
   const target=e.target.closest("[data-stock]");
   if(!target)return;
@@ -323,6 +377,7 @@ function updateNav(){const collapsed=document.body.classList.contains("nav-colla
 document.body.classList.toggle("nav-collapsed",prefs.get("quant-nav-collapsed",false));updateNav();
 $("collapse-nav").onclick=()=>{document.body.classList.toggle("nav-collapsed");prefs.set("quant-nav-collapsed",document.body.classList.contains("nav-collapsed"));updateNav();chart?.resize();};
 if (selectedMarket === "CN") {
+  $("system-data-coverage").innerHTML = marketDataCoverageTable(selectedMarket);
   load();
   setInterval(() => { if (!document.hidden) load(); }, 15000);
 }

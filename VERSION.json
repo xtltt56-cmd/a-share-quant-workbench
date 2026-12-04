@@ -1,6 +1,6 @@
 {
-  "version": "0.2.9",
-  "channel": "preview",
+  "version": "0.2.12",
+  "channel": "stable",
   "product_name": "股票量化研究工作台",
   "distribution": "source"
 }

@@ -92,6 +92,24 @@ def test_daily_refresh_if_due_updates_local_lake(tmp_path) -> None:
     assert provider.list_calls == 1
 
 
+def test_probe_target_populates_missing_benchmark_without_full_universe_scan(tmp_path) -> None:
+    provider = FakeProvider()
+
+    summary = refresh_daily_data_if_due(
+        tmp_path,
+        end_date=date(2026, 8, 12),
+        provider=provider,
+        minimum_history_rows=1,
+        probe_target=True,
+    )
+
+    index = pd.read_parquet(tmp_path / "lake" / "daily_bars" / "000300.parquet")
+    assert summary.symbols_failed == 0
+    assert summary.symbols_seen == 1
+    assert index["symbol"].astype(str).tolist() == ["000300"]
+    assert provider.list_calls == 1
+
+
 def test_daily_refresh_if_due_skips_when_all_files_are_current(tmp_path) -> None:
     provider = FakeProvider()
     refresh_daily_data_if_due(tmp_path, end_date=date(2026, 8, 12), provider=provider)

@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from a_share_quant.contracts.data import ProviderConfigurationError, ProviderRequestError
+from a_share_quant.contracts.realtime import RealTimeQuote
 from a_share_quant.data.realtime.akshare import AKShareRealTimeProvider
 from a_share_quant.data.realtime.rqdata import RQDataRealTimeProvider
 from a_share_quant.data.realtime.tushare import TushareRealTimeProvider
@@ -470,6 +471,48 @@ def test_akshare_priority_quotes_skip_one_bad_symbol_and_keep_other_symbols(
 
     assert calls == ["000001", "000002"]
     assert [quote.symbol for quote in quotes] == ["000002"]
+
+
+def test_akshare_priority_prefers_timestamped_batch():
+    now = datetime(2026, 12, 1, 1, 40, tzinfo=timezone.utc)
+    calls = []
+
+    def batch(symbols, timeout):
+        calls.append((symbols, timeout))
+        return (RealTimeQuote("600519", "SSE", now, now, 1000, "Tencent"),)
+
+    provider = AKShareRealTimeProvider(priority_batch_fetcher=batch, wall_clock=lambda: now)
+    try:
+        quotes = provider.get_priority_quotes(["600519", "000001"])
+    finally:
+        provider.close()
+
+    assert calls == [(("600519", "000001"), 8)]
+    assert [quote.source for quote in quotes] == ["Tencent"]
+
+
+def test_akshare_budget_applies_to_entire_priority_fallback(monkeypatch):
+    current = 0.0
+    calls = []
+
+    def request(function, *, symbol, timeout_seconds, **_):
+        nonlocal current
+        calls.append((symbol, timeout_seconds))
+        current += timeout_seconds
+        raise ProviderRequestError("timed out")
+
+    monkeypatch.setitem(sys.modules, "akshare", types.SimpleNamespace(stock_bid_ask_em=request))
+    provider = AKShareRealTimeProvider(
+        priority_timeout_seconds=5, monotonic_clock=lambda: current,
+    )
+    monkeypatch.setattr(provider, "_call", request)
+    try:
+        with pytest.raises(ProviderRequestError):
+            provider.get_priority_quotes(["600519", "000001", "000002"])
+    finally:
+        provider.close()
+
+    assert calls == [("600519", 5)]
 
 
 def test_tushare_realtime_provider_requires_token_before_importing_client() -> None:
